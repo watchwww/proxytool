@@ -14,7 +14,6 @@ pub async fn launch_pairs(
     ctx: &Ctx,
     selected: &[Node],
     ports_vec: &[u16],
-    daemon: bool,
 ) -> Result<Launched> {
     let pairs: Vec<(&Node, u16)> = selected
         .iter()
@@ -141,18 +140,7 @@ pub async fn launch_pairs(
         "singbox-",
         &[cfg_path.clone(), log_path.clone()],
     );
-    if daemon {
-        say!("daemon 模式 pid={pid} 已分离");
-        return Ok(Launched {
-            pid,
-            config_path: cfg_path,
-        });
-    }
-    say!("前台运行中，等待退出...");
-    let ports = ports_vec.to_vec();
-    let _ = child.wait().await;
-    // 前台退出后清理运行态（进程已结束）
-    let _ = ctx.remove_running(&ports).await;
+    // sing-box 已脱离进程组分离运行；看护任务负责存活/失活处置，启动函数不等待子进程退出
     Ok(Launched {
         pid,
         config_path: cfg_path,
@@ -225,7 +213,7 @@ pub async fn relaunch_from_running(ctx: &Ctx, ports: &[u16]) -> Result<()> {
         let st = ctx.state.read().await;
         resolve_mapped_nodes(&st, ports)?
     };
-    launch_pairs(ctx, &selected, ports, true).await.map(|_| ())
+    launch_pairs(ctx, &selected, ports).await.map(|_| ())
 }
 
 /// 热切换核心：杀旧进程，按切换后的映射重启；新节点起不来则回退旧节点
@@ -267,7 +255,7 @@ pub async fn restart_running(ctx: &Ctx, ports: &[u16]) -> Result<()> {
     Ok(())
 }
 
-/// 单端口 daemon：按候选顺序逐个尝试，启动+验证失败自动顺延下一个
+/// 单端口启动：按候选顺序逐个尝试，启动+验证失败自动顺延下一个
 pub async fn run_single_with_failover(
     ctx: &Ctx,
     ordered: Vec<Node>,
@@ -293,7 +281,7 @@ pub async fn run_single_with_failover(
             "尝试 {attempts}/{max_tries}: [{}] {}:{} {}ms",
             node.sub, node.addr, node.port, node.delay_ms
         );
-        let launched = match launch_pairs(ctx, std::slice::from_ref(&node), &ports_vec, true).await {
+        let launched = match launch_pairs(ctx, std::slice::from_ref(&node), &ports_vec).await {
             Ok(l) => l,
             Err(e) => {
                 say!("  启动失败: {e}，下一个");
@@ -336,7 +324,7 @@ pub async fn launch_fresh(
     timeout: u64,
 ) -> Result<bool> {
     let timeout = timeout.max(1);
-    let launched = match launch_pairs(ctx, std::slice::from_ref(node), &[port], true).await {
+    let launched = match launch_pairs(ctx, std::slice::from_ref(node), &[port]).await {
         Ok(l) => l,
         Err(e) => {
             say!("   上线失败: {e}");

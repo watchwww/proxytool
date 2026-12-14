@@ -171,6 +171,21 @@ pub enum Health {
     Uncertain(UncertainCause),
 }
 
+/// 健康判定顺带拿到的实测数据，供回写在役节点展示字段
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthStats {
+    pub delay_ms: i32,
+    pub exit_ip: String,
+    pub cc: String,
+}
+
+/// 判定结果 + 实测数据：只有 `Health::Ok` 才带 `stats`，其余分支无可信数据
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthOutcome {
+    pub health: Health,
+    pub stats: Option<HealthStats>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeadCause {
     /// 目标与出口探针都不通：节点出不去网
@@ -183,6 +198,8 @@ pub enum DeadCause {
 pub enum UncertainCause {
     /// 出口探针站点自身不可用（直连对照同样失败），无法区分节点死与站点故障
     ExitProbeUnavailable,
+    /// 目标可达但没拿到出口 IP：无法确认流量真经节点出去，不报 Ok 也不标死
+    ExitIpUnknown,
     /// 整体超出判定预算：链路异常慢，本轮不下结论，下轮重试
     ProbeTimeout,
 }
@@ -200,6 +217,7 @@ impl UncertainCause {
     pub const fn describe(self) -> &'static str {
         match self {
             Self::ExitProbeUnavailable => "出口探针站点不可用",
+            Self::ExitIpUnknown => "出口 IP 未取到，无法确认流量经节点",
             Self::ProbeTimeout => "判定超时",
         }
     }
@@ -216,17 +234,18 @@ pub async fn health_via_proxy(
     ip_url: &str,
     local_ip: Option<&str>,
     timeout: u64,
-) -> Health {
+) -> HealthOutcome {
     // 总闸：各步虽有各自超时，串起来仍能把看护周期拖长（曾达 26s）。
     // 预算是各步之和再放宽 2s，正常不会触发；触发即判 Uncertain，不下结论
     let budget = Duration::from_secs(timeout + IPINFO_TIMEOUT_SECS + 2);
     // 类型擦除：本判定嵌在 server 的 job future 深处，具体类型层层嵌套会触及
     // 编译器的递归深度上限（recursion_depth_exceeding_limit）
-    let judge: Pin<Box<dyn Future<Output = Health> + Send + '_>> =
+    let judge: Pin<Box<dyn Future<Output = HealthOutcome> + Send + '_>> =
         Box::pin(judge_health(probe_port, target, ip_url, local_ip, timeout));
-    tokio::time::timeout(budget, judge)
-        .await
-        .unwrap_or(Health::Uncertain(UncertainCause::ProbeTimeout))
+    tokio::time::timeout(budget, judge).await.unwrap_or(HealthOutcome {
+        health: Health::Uncertain(UncertainCause::ProbeTimeout),
+        stats: None,
+    })
 }
 
 /// `health_via_proxy` 的判定主体，独立成函数以免 future 嵌套过深
@@ -236,42 +255,58 @@ async fn judge_health(
     ip_url: &str,
     local_ip: Option<&str>,
     timeout: u64,
-) -> Health {
+) -> HealthOutcome {
     // 探针通道连不上是实例问题（未就绪/配置过时），不能据此判节点死
     if !probe_channel_alive(probe_port).await {
-        return Health::InstanceDown;
+        return HealthOutcome { health: Health::InstanceDown, stats: None };
     }
     let proxy = socks_proxy_url(probe_port);
     let ip_timeout = timeout.min(IPINFO_TIMEOUT_SECS);
     // 目标与出口**并行**：出口 IP 无论如何都要拿（判"出口是本机"），
     // 串行等待两个互不依赖的请求只会白白叠加看护延迟
-    let (target_reachable, exit_ip) = tokio::join!(
+    let (target, exit) = tokio::join!(
         probe_target(&proxy, target, timeout),
         probe_exit_ip(&proxy, ip_url, ip_timeout)
     );
+    let target_reachable = target.as_ref().is_some_and(|(s, _)| is_reachable(*s));
     // 目标与出口都不通时，先直连对照同一站点：探针站点自己挂了就不能下死亡结论，
     // 否则一次站点抖动会把整池节点标死（2026-09-14 事故的同类风险）
-    if exit_ip.is_none()
+    if exit.is_none()
         && !target_reachable
         && crate::ipinfo::fetch_my_ip(ip_url, ip_timeout).await.is_err()
     {
-        return Health::Uncertain(UncertainCause::ExitProbeUnavailable);
+        return HealthOutcome {
+            health: Health::Uncertain(UncertainCause::ExitProbeUnavailable),
+            stats: None,
+        };
     }
-    decide_health(target_reachable, exit_ip.as_deref(), local_ip)
+    let health = decide_health(
+        target_reachable,
+        exit.as_ref().map(|(ip, _)| ip.as_str()),
+        local_ip,
+    );
+    // 判定成功才回写实测数据：拿不到出口 IP 的分支没有可信数据，别污染展示
+    let stats = match (&health, target, exit) {
+        (Health::Ok, Some((_, delay_ms)), Some((exit_ip, cc))) => Some(HealthStats {
+            delay_ms,
+            exit_ip,
+            cc,
+        }),
+        _ => None,
+    };
+    HealthOutcome { health, stats }
 }
 
-/// 经代理探目标站是否可达（只看状态码）
-async fn probe_target(proxy: &str, target: &str, timeout: u64) -> bool {
+/// 经代理探目标站：返回 (状态码, 延迟ms)，只看状态码判可达
+async fn probe_target(proxy: &str, target: &str, timeout: u64) -> Option<(u16, i32)> {
     http_get_via_socks(proxy, target, timeout, NO_BODY)
         .await
-        .is_some_and(|(s, _, _)| is_reachable(s))
+        .map(|(s, _, ms)| (s, ms))
 }
 
-/// 经代理取出口 IP（读响应体解析）
-async fn probe_exit_ip(proxy: &str, ip_url: &str, timeout: u64) -> Option<String> {
-    crate::ipinfo::fetch_ip_via_proxy(proxy, ip_url, timeout)
-        .await
-        .map(|(ip, _)| ip)
+/// 经代理取出口 IP 与国家码（读响应体解析）
+async fn probe_exit_ip(proxy: &str, ip_url: &str, timeout: u64) -> Option<(String, String)> {
+    crate::ipinfo::fetch_ip_via_proxy(proxy, ip_url, timeout).await
 }
 
 /// 判定真源（纯函数，便于穷举分支）
@@ -287,7 +322,13 @@ pub fn decide_health(
         return Health::Dead(DeadCause::DirectExit);
     }
     if target_reachable {
-        Health::Ok
+        // 目标可达但出口 IP 没拿到：无法确认流量真经节点出去（可能是直连/泄漏），
+        // 不报 Ok 也不标死，交下一轮重试。否则 store 里仍是 -1ms/ip=- 的假活展示
+        if exit_ip.is_none() {
+            Health::Uncertain(UncertainCause::ExitIpUnknown)
+        } else {
+            Health::Ok
+        }
     } else if exit_ip.is_some() {
         Health::TargetRefused
     } else {
@@ -880,5 +921,13 @@ mod tests {
             decide_health(false, None, Some("1.2.3.4")),
             Health::Dead(DeadCause::ExitUnreachable)
         );
+    }
+
+    #[test]
+    fn test_decide_health_target_ok_without_exit_ip_is_uncertain() {
+        // 目标可达但出口 IP 没拿到：不能确认流量经节点，不报 Ok（避免假活展示）
+        let expected = Health::Uncertain(UncertainCause::ExitIpUnknown);
+        assert_eq!(decide_health(true, None, Some("1.2.3.4")), expected);
+        assert_eq!(decide_health(true, None, None), expected);
     }
 }

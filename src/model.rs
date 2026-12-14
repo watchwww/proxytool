@@ -144,7 +144,7 @@ pub struct SubMeta {
     pub updated_at: Option<DateTime<Utc>>,
 }
 
-/// 运行中代理（daemon 落盘，用于 status/stop）
+/// 运行中代理（落盘，用于 status/stop）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunningProxy {
     pub port: u16,

@@ -125,7 +125,6 @@ pub async fn auto(ctx: &Arc<Ctx>, p: AutoParams) -> Result<()> {
                 ports: None,
                 distinct_cc: false,
                 strategy: "score".into(),
-                daemon: !p.no_daemon,
                 filter: p.filter.clone(),
                 retries: p.retries,
                 verify_url: Some(probe_url.clone()),
@@ -140,18 +139,16 @@ pub async fn auto(ctx: &Arc<Ctx>, p: AutoParams) -> Result<()> {
             run_single_with_failover(ctx, ordered, p.port, p.retries, &probe_url, probe_timeout).await?;
         }
     }
-    if !p.no_daemon {
-        let cfg = WatchConfig {
-            filter: p.filter.clone(),
-            verify_url: probe_url.clone(),
-        };
-        start_watch(ctx, p.port, cfg).await?;
-        say!("进入常驻看护（改 config.toml 需 serve --stop 重启生效），失活自动更换");
-    }
+    let cfg = WatchConfig {
+        filter: p.filter.clone(),
+        verify_url: probe_url.clone(),
+    };
+    start_watch(ctx, p.port, cfg).await?;
+    say!("进入常驻看护（改 config.toml 需 serve --stop 重启生效），失活自动更换");
     Ok(())
 }
 
-/// 启动代理（单或多端口）；daemon 成功后带看护（失活自动更换）
+/// 启动代理（单或多端口）；启动成功后带看护（失活自动更换）
 #[allow(clippy::too_many_lines, reason = "run 包含端口检查+启动+看护等步骤")]
 #[allow(clippy::cast_possible_truncation, reason = "端口范围已由上文校验 <= u16::MAX")]
 pub async fn run(ctx: &Arc<Ctx>, p: RunParams) -> Result<()> {
@@ -237,31 +234,29 @@ pub async fn run(ctx: &Arc<Ctx>, p: RunParams) -> Result<()> {
         .verify_url
         .clone()
         .unwrap_or_else(|| settings.probe_url.clone());
-    let result = if p.daemon && ports_vec.len() == 1 {
+    let result = if ports_vec.len() == 1 {
         let timeout = settings.probe_timeout;
         run_single_with_failover(ctx, ordered, ports_vec[0], p.retries, &verify_url, timeout).await
     } else {
-        // 多端口或前台：一次性启动（无顺延）
+        // 多端口：一次性启动（无顺延）
         let n = ports_vec.len();
         if ordered.len() < n {
             return Err(anyhow!("可用节点 {} 少于端口数 {}", ordered.len(), n));
         }
         let selected: Vec<Node> = ordered.into_iter().take(n).collect();
-        launch_pairs(ctx, &selected, &ports_vec, p.daemon).await?;
+        launch_pairs(ctx, &selected, &ports_vec).await?;
         Ok(())
     };
     result?;
-    if p.daemon {
-        // 与 auto 一致：daemon 端口默认带看护（失活自动更换，参数写 meta 供 serve 重启恢复）
-        for pv in &ports_vec {
-            let cfg = WatchConfig {
-                filter: p.filter.clone(),
-                verify_url: verify_url.clone(),
-            };
-            start_watch(ctx, *pv, cfg).await?;
-        }
-        say!("进入常驻看护（改 config.toml 需 serve --stop 重启生效），失活自动更换");
+    // 与 auto 一致：端口默认带看护（失活自动更换，参数写 meta 供 serve 重启恢复）
+    for pv in &ports_vec {
+        let cfg = WatchConfig {
+            filter: p.filter.clone(),
+            verify_url: verify_url.clone(),
+        };
+        start_watch(ctx, *pv, cfg).await?;
     }
+    say!("进入常驻看护（改 config.toml 需 serve --stop 重启生效），失活自动更换");
     Ok(())
 }
 

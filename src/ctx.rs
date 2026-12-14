@@ -122,16 +122,49 @@ impl Ctx {
     /// 探针端口、`ip_api_url`、本机 IP 基线都在内部取齐：调用方各自组装参数迟早会漏一项，
     /// 造出"看护说在线、切换说已死"的自相残杀
     pub async fn health_of(&self, port: u16, target: &str, timeout: u64) -> tester::Health {
+        self.health_outcome(port, target, timeout).await.health
+    }
+
+    /// 判定并把实测延迟/出口 IP 回写在役节点（消除 store 里 -1ms/ip=- 的假活展示）。
+    /// health_of 也走这里，所有调用点自动获得回写，无需各自重复探测出口 IP。
+    async fn health_outcome(&self, port: u16, target: &str, timeout: u64) -> tester::HealthOutcome {
         let settings = self.settings().await;
         let local_ip = self.local_public_ip().await;
-        tester::health_via_proxy(
+        let outcome = tester::health_via_proxy(
             config_gen::probe_port(port),
             target,
             &settings.ip_api_url,
             local_ip.as_deref(),
             timeout,
         )
-        .await
+        .await;
+        if outcome.health == tester::Health::Ok && let Some(stats) = &outcome.stats {
+            self.record_health_stats(port, stats).await;
+        }
+        outcome
+    }
+
+    /// 回写实测数据到该端口在役节点；无映射或写失败都不影响判定本身
+    async fn record_health_stats(&self, port: u16, stats: &tester::HealthStats) {
+        let node_id = {
+            let st = self.snapshot().await;
+            st.running
+                .iter()
+                .find(|r| r.port == port)
+                .map(|r| r.node_id.clone())
+        };
+        let Some(node_id) = node_id else { return; };
+        let now = chrono::Utc::now();
+        let _ = self
+            .replace_all(|st| {
+                if let Some(n) = st.nodes.iter_mut().find(|n| n.id == node_id) {
+                    n.delay_ms = stats.delay_ms;
+                    n.exit_ip = Some(stats.exit_ip.clone());
+                    n.cc = Some(stats.cc.clone());
+                    n.last_test_at = Some(now);
+                }
+            })
+            .await;
     }
 
     /// 占住端口（ guard 存活期间有效；同一任务内不可重入，auto 调 stop 走 `stop_inner` 直调）

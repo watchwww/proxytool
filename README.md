@@ -14,7 +14,7 @@
 - 一键全流程 `auto`：更新订阅 -> 测速 -> 剪枝 -> 流式探测（**有可用立刻上线，速度更快超 10% 立刻替换**）-> 常驻看护；job 始终在 server 内后台执行，Ctrl+C 只退出 CLI 回显不影响执行
 - 常驻看护（server 内任务）：周期经代理实测目标网址，连续 `watch_fail_threshold` 次失败或 sing-box 进程死亡立即自动更换；冷却防抖
 - 本机公网 IP 对照（`myip`）与代理出口 IP 对比
-- 单/多出口代理：生成 sing-box 配置并启动，支持 `daemon`、`distinct-cc`、`random` 策略、`--filter` 精选节点
+- 单/多出口代理：生成 sing-box 配置并启动（始终分离运行、启动即带看护，无前台等待模式），支持 `distinct-cc`、`random` 策略、`--filter` 精选节点
 - 节点健康：订阅解析时过滤内网/保留地址与端口 0 的畸形节点；切换/看护实测基准网址，假活节点（出口也不通）当场删除；`prune --invalid` 清理存量畸形节点
 - 存储：SQLite（`state.db`，WAL），节点表端点部分唯一索引；运行态唯一真源为 `running` 表（**server 运行期间唯一写者是 server，请勿直改 state.db**）
 
@@ -121,10 +121,10 @@ proxytool probe --filter "香港|HK" --batch-size 10 --max-batches 20  # 正则�
 proxytool list --alive-only          # --sort delay|speed|cc --json
 proxytool status                     # server 状态 / 端口 / 看护标记
 
-# 6. 启动代理（需 sing-box；单端口 daemon 失败自动顺延 --retries，默认 3）
-proxytool run --port 10808 --daemon                      # 延迟最低的存活节点
-proxytool run --port 18282 --daemon --filter "1.2.3.4"   # 精选节点
-proxytool run --ports 10808,10809 --daemon --distinct-cc # 多出口不同国家优先
+# 6. 启动代理（需 sing-box；单端口失败自动顺延 --retries，默认 3）
+proxytool run --port 10808                                # 延迟最低的存活节点
+proxytool run --port 18282 --filter "1.2.3.4"             # 精选节点
+proxytool run --ports 10808,10809 --distinct-cc           # 多出口不同国家优先
 
 # 7. 验证出口（与 myip 对比 IP 是否变化；入站为 mixed，同端口兼容 socks5h/http）
 curl -x socks5h://127.0.0.1:10808 -m 15 -s https://api.ip.sb/geoip
@@ -171,7 +171,8 @@ CLI（瘦客户端）                          server（serve 常驻，唯一写
 - 写命令（sub update/test/prune/probe/auto/run/stop/switch/ipinfo）→ job 提交 → CLI tail `logs/job.log` 直到完成；CLI 被 Ctrl+C 掐掉只断回显，job 继续
 - **同一时刻只允许一个 job**（job.log 为固定名，并发会串写；也避免重复消耗资源）：已有 job 在跑时提交会被拒；`serve --stop` 不走 job，任何时候都可用
 - 读命令（list/status/export/myip）直读 SQLite（WAL 并发读安全），不依赖 server
-- server 崩溃/被杀：sing-box 因 `process_group(0)` 存活，下次启动 re-adopt（`running` 表按 pid 校验），看护按 `meta watch:<port>` 恢复
+- server 崩溃/被杀：sing-box 因 `process_group(0)` 存活，下次启动 re-adopt（`running` 表按 pid 校验），看护按 `meta watch:<port>` 恢复。detached 模式下恢复靠下次写命令懒拉起、无进程监督；需要无人值守时应让 systemd 以 `Type=simple` 单元监督 `serve --foreground` 作为唯一所有者（`KillMode=process` 保证重启清理不误杀被 re-adopt 的 sing-box），不要与 detached 自动拉起混用
+- 运维注意：优雅重启 server 单元（`systemctl --user restart proxytool-server`）会走 SIGTERM→teardown 杀 sing-box 并删运行行，新 server 无可收养，代理会一直停到同步 `restart proxytool.service`（触发单元）重新拉起为止；SIGKILL 崩溃路径不受影响、自动 re-adopt
 
 ## 节点字段（精简存储）
 

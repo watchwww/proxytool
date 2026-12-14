@@ -354,11 +354,17 @@ mod cli_tests {
                 assert_eq!(opts.port, 10808);
                 assert_eq!(opts.batch_size, None);
                 assert_eq!(opts.max_batches, None);
-                assert!(!opts.no_daemon);
                 assert!(!opts.skip_update);
             }
             _ => panic!("auto 解析到错误子命令"),
         }
+    }
+
+    #[test]
+    fn test_daemon_flags_removed() {
+        // 前台等待语义已删除：run/auto 恒 daemon，旧 flag 不再被接受
+        assert!(Cli::try_parse_from(["proxytool", "run", "--daemon"]).is_err());
+        assert!(Cli::try_parse_from(["proxytool", "auto", "--no-daemon"]).is_err());
     }
 
     #[test]

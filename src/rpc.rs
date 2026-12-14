@@ -148,9 +148,6 @@ pub struct AutoParams {
     /// 失败自动顺延的最多尝试数
     #[arg(long, default_value_t = 3)]
     pub retries: usize,
-    /// 代理前台运行（缺省 daemon）；auto 自身始终是 server 内后台 job
-    #[arg(long, default_value_t = false)]
-    pub no_daemon: bool,
     #[arg(long, default_value_t = false)]
     pub skip_update: bool,
     #[arg(long, default_value_t = false)]
@@ -179,7 +176,6 @@ impl Default for AutoParams {
             probe_timeout: None,
             probe_url: None,
             retries: 3,
-            no_daemon: false,
             skip_update: false,
             skip_test: false,
             skip_prune: false,
@@ -203,14 +199,12 @@ pub struct RunParams {
     /// 选节点策略：score=综合评分优先（默认，速度为主延迟折算）、least-latency=最低延迟、random=随机
     #[arg(long, default_value = "score")]
     pub strategy: String,
-    #[arg(long, default_value_t = false)]
-    pub daemon: bool,
     #[arg(long)]
     pub filter: Option<String>,
-    /// 单端口 daemon 失败自动顺延的最多尝试数（多端口/前台不适用）
+    /// 单端口失败自动顺延的最多尝试数（多端口不适用）
     #[arg(long, default_value_t = 3)]
     pub retries: usize,
-    /// 启动后自验证的目标 URL（单端口 daemon）；缺省读 config.toml 的 `probe_url`
+    /// 启动后自验证的目标 URL（单端口）；缺省读 config.toml 的 `probe_url`
     #[arg(long)]
     pub verify_url: Option<String>,
 }
@@ -223,7 +217,6 @@ impl Default for RunParams {
             ports: None,
             distinct_cc: false,
             strategy: "score".into(),
-            daemon: false,
             filter: None,
             retries: 3,
             verify_url: None,

@@ -1,0 +1,14 @@
+version: 2
+updates:
+  # Cargo 依赖（仓库根目录）。
+  #
+  # `lockfile-only`：清单里的版本需求是下限而非锁定（`tokio = "1"` 即 `^1`），
+  # 范围内的小版本更新只需刷新 `Cargo.lock`。默认策略会在每个 patch 发布时
+  # 改写下限、制造无意义的清单 diff；Dependabot 对 cargo 只接受 `auto` 与
+  # `lockfile-only` 两种策略，因此不再自动提大版本升级，大版本一律人工评审
+  # 后手动进行（参见 rig 的同款配置）。
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    versioning-strategy: lockfile-only

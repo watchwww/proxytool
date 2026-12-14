@@ -60,6 +60,21 @@ async fn ensure_server() -> Result<()> {
     if connect_ok().await {
         return Ok(());
     }
+    // systemd 托管模式（proxytool-server.service）下 server 由 systemd 拉起：
+    // 触发单元经环境变量要求本进程只等不拉，避免与 systemd 实例抢 socket 双所有者
+    if let Some(wait) = server_wait_from_env(std::env::var(WAIT_SERVER_ENV).ok().as_deref()) {
+        let steps = (wait.as_millis() / 100).max(1);
+        for _ in 0..steps {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if connect_ok().await {
+                return Ok(());
+            }
+        }
+        return Err(anyhow!(
+            "等待外部 server 就绪超时（{}s，环境变量 {WAIT_SERVER_ENV}）：请确认 proxytool-server.service 已启动",
+            wait.as_secs()
+        ));
+    }
     // 与 serve 默认路径共用同一分叉逻辑（后台、独立进程组）
     crate::server::spawn_detached()?;
     for _ in 0..50 {
@@ -69,6 +84,15 @@ async fn ensure_server() -> Result<()> {
         }
     }
     Err(anyhow!("server 启动超时"))
+}
+
+/// 外部 server 等待窗口的环境变量名（秒）：systemd 触发单元设置，手动调用不设即走自动拉起
+const WAIT_SERVER_ENV: &str = "PROXYTOOL_WAIT_SERVER_SECS";
+
+/// 解析等待窗口：缺失/非法/非正数都视为未设置（回落自动拉起行为）
+fn server_wait_from_env(raw: Option<&str>) -> Option<std::time::Duration> {
+    let secs: u64 = raw?.trim().parse().ok()?;
+    (secs > 0).then(|| std::time::Duration::from_secs(secs))
 }
 
 /// 增量读取日志文件新内容打印到 stdout（异步版，不占 executor 线程）
@@ -154,5 +178,23 @@ pub async fn run_job(kind: &str, args: serde_json::Value, follow: bool) -> Resul
             };
         }
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+}
+
+#[cfg(test)]
+mod wait_env_tests {
+    use super::*;
+
+    #[test]
+    fn test_server_wait_from_env() {
+        assert_eq!(server_wait_from_env(None), None);
+        assert_eq!(
+            server_wait_from_env(Some("30")),
+            Some(std::time::Duration::from_secs(30))
+        );
+        assert_eq!(server_wait_from_env(Some("0")), None);
+        assert_eq!(server_wait_from_env(Some("abc")), None);
+        assert_eq!(server_wait_from_env(Some("-5")), None);
+        assert_eq!(server_wait_from_env(Some("")), None);
     }
 }
