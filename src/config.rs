@@ -53,8 +53,17 @@ watch_cooldown_secs = 60
 # 流式替换阈值：新节点速度超出现役该倍率才替换
 replace_speed_ratio = 1.10
 
-# include 模式（network policy）：命中以下条目的目标才走代理，其余全部直连
-# 留空 = 关闭（默认，所有经代理端口的流量都走节点）
+# 单端口快速启动失败后持续恢复，间隔按倍数增长至上限
+auto_recover = true
+recover_retry_secs = 10
+recover_max_retry_secs = 300
+auto_update = true
+update_interval_hours = 6
+update_on_exhausted = true
+update_cooldown_secs = 300
+
+# 默认代理全部流量。开启且列表非空时，仅命中列表的目标走代理，其余直连。
+include_enabled = false
 # 条目语法：
 #   172.64.128.0/20        IPv4/IPv6 CIDR
 #   github.com             域名后缀（覆盖裸域与全部子域）
@@ -76,7 +85,7 @@ pub fn load_or_create() -> anyhow::Result<Settings> {
         anyhow::anyhow!("配置解析失败 {}: {e}（可删除该文件后重跑以重新生成默认配置）", path.display())
     })?;
     // include 条目加载期即校验，配置错误尽早暴露
-    crate::config_gen::split_include(&settings.include)?;
+    crate::config_gen::split_include(settings.effective_include())?;
     Ok(settings)
 }
 
@@ -122,6 +131,10 @@ mod config_tests {
         assert_eq!(s.watch_fail_threshold, 2);
         assert_eq!(s.watch_cooldown_secs, 60);
         assert!((s.replace_speed_ratio - 1.10).abs() < 1e-9);
+        assert!(s.auto_recover && s.auto_update && s.update_on_exhausted);
+        assert_eq!(s.update_interval_hours, 6);
+        assert_eq!(s.update_cooldown_secs, 300);
+        assert!(!s.include_enabled);
         assert!(s.include.is_empty());
     }
 
@@ -144,7 +157,7 @@ page_size = 1000
 
     #[test]
     fn test_include_entries_parse() {
-        let s: Settings = toml::from_str(
+        let mut s: Settings = toml::from_str(
             r#"test_concurrency = 32
 page_size = 1000
 ip_api_url = "https://api.ip.sb/geoip"
@@ -153,6 +166,9 @@ include = ["github.com", "*.github.com", "172.64.128.0/20", "2606:4700:cf1::/48"
         )
         .unwrap();
         assert_eq!(s.include.len(), 4);
+        assert!(s.effective_include().is_empty());
+        s.include_enabled = true;
+        assert_eq!(s.effective_include(), s.include);
         // 非法 CIDR 在加载期报错
         assert!(crate::config_gen::split_include(&["10.0.0.0/33".to_string()]).is_err());
         assert!(crate::config_gen::split_include(&["::1/129".to_string()]).is_err());

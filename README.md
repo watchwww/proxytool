@@ -12,7 +12,7 @@
 - 真实探测 `probe`：逐个节点起临时 sing-box，经本地 socks 抓 `probe_url`（成功=2xx/3xx，429/403 限流也算可达），延迟=耗时，速度=**采样前 256KB** 的吞吐（不读全文：chatgpt 首版单次就 558KB，读全文会把慢节点拖到超时），失败重试一次再回退 `generate_204` 保活；小批量逐批，全量测完取速度最快（速度优先、延迟其次）
 - 启动/切换/看护的验证**只读状态码**不读响应体，超时统一用 `probe_timeout`：验证的是"能否连通"，不该被目标页面大小左右
 - 一键全流程 `auto`：更新订阅 -> 测速 -> 剪枝 -> 流式探测（**有可用立刻上线，速度更快超 10% 立刻替换**）-> 常驻看护；job 始终在 server 内后台执行，Ctrl+C 只退出 CLI 回显不影响执行
-- 常驻看护（server 内任务）：周期经代理实测目标网址，连续 `watch_fail_threshold` 次失败或 sing-box 进程死亡立即自动更换；冷却防抖
+- 常驻看护（server 内任务）：周期经代理实测目标网址，连续失败达阈值时先验证候选再切换，进程死亡优先用原节点重启
 - 本机公网 IP 对照（`myip`）与代理出口 IP 对比
 - 单/多出口代理：生成 sing-box 配置并启动（始终分离运行、启动即带看护，无前台等待模式），支持 `distinct-cc`、`random` 策略、`--filter` 精选节点
 - 节点健康：订阅解析时过滤内网/保留地址与端口 0 的畸形节点；切换/看护实测基准网址，假活节点（出口也不通）当场删除；`prune --invalid` 清理存量畸形节点
@@ -48,9 +48,32 @@ watch_fail_threshold = 2
 watch_cooldown_secs = 60
 # 流式替换阈值：新节点速度超出现役该倍率才替换
 replace_speed_ratio = 1.10
+
+# 单端口启动失败后持续恢复，退避间隔从 10 秒逐步增至 5 分钟
+auto_recover = true
+recover_retry_secs = 10
+recover_max_retry_secs = 300
+
+# 自动刷新已配置的订阅，后台定期刷新与故障触发共用冷却时间
+auto_update = true
+update_interval_hours = 6
+update_on_exhausted = true
+update_cooldown_secs = 300
+
+# 默认代理全部流量，开启并填写列表后仅代理命中的目标
+include_enabled = false
+include = []
 ```
 
 改完配置需重启 server 生效：`proxytool serve --stop`（下次写命令会自动拉起）。server 运行期间以内存为唯一真源，config.toml 不再被反复读取，因此不会出现新旧配置混用。
+
+## 故障恢复
+
+单端口 `run` 先快速尝试 `--retries` 个候选。失败后，看护在临时回环端口并发验证候选，每轮轮换一批，优先使用最先通过出口验证的节点。缓存为空或本轮没有可用节点时尝试刷新 `subs.json`。获取失败会保留旧节点，正在服务的节点也会保留。设置 `auto_update = false` 可关闭定时和故障触发的自动刷新。
+
+`run` 等到代理实际可用才报告成功。按 Ctrl+C 只会退出日志跟踪，`proxytool stop --port 10808` 可终止该端口的后台恢复。进程切换仍会短暂重绑业务端口，已有连接可能断开。多端口同时启动仍按整组执行。
+
+用户级 systemd 可使用 `systemd/proxytool.service.d/recovery.conf`，启动命令失败后间隔 15 秒重试。隔离测试使用 `cargo build && python3 tests/recovery.py`，需要本机有 sing-box、curl 和 Python 3。
 
 ## 依赖
 
@@ -91,7 +114,7 @@ git 来源走本地缓存仓库（`git-cache`，只拉树与目标文件），�
 - `state.db`：主库（nodes/subs/running/meta）
 - `server.sock`：server RPC 通道（`serve --stop` 或退出时清理；残留无响应会自动重建）
 - `logs/serve.log`：server 自身日志（固定名，每次启动清空）
-- `logs/job.log`：后台 job 的执行日志（auto/probe/test/run/stop/switch 等；固定名，每个 job 清空重写）
+- `logs/job.log`：批量任务的日志，每次执行覆盖。启动和停止分别使用 `logs/run-<id>.log` 和 `logs/stop-<id>.log`
 - `logs/singbox/singbox-<pid>-<seq>.json/.log`：生成的代理配置与日志（保留最新 20 组，`stop` 删配置留日志）
 - `git-cache/<host>_<repo>`：git 订阅的本地缓存仓库（仅存树，文件按需拉取）
 
@@ -165,11 +188,11 @@ CLI（瘦客户端）                          server（serve 常驻，唯一写
   sub update/test/probe/auto/run/        ├─ db-writer 线程（rusqlite 串行）
   stop/switch/ipinfo ──RPC(server.sock)─►├─ supervisor：launch/failover/replace（sing-box 子进程，process_group(0)）
                                           ├─ watch 任务：周期实测，失活即换（按 meta 恢复）
-                                          └─ job 注册表：kind/log/结果（CLI tail logs/job.log）
+                                          └─ job 注册表：kind/log/结果（CLI 跟踪任务日志）
 ```
 
-- 写命令（sub update/test/prune/probe/auto/run/stop/switch/ipinfo）→ job 提交 → CLI tail `logs/job.log` 直到完成；CLI 被 Ctrl+C 掐掉只断回显，job 继续
-- **同一时刻只允许一个 job**（job.log 为固定名，并发会串写；也避免重复消耗资源）：已有 job 在跑时提交会被拒；`serve --stop` 不走 job，任何时候都可用
+- 写命令（sub update/test/prune/probe/auto/run/stop/switch/ipinfo）→ job 提交 → CLI 跟踪对应任务日志 直到完成；CLI 被 Ctrl+C 掐掉只断回显，job 继续
+- 批量任务之间互斥。启动和停止使用端口锁及独立日志，可与其他端口的任务并行。
 - 读命令（list/status/export/myip）直读 SQLite（WAL 并发读安全），不依赖 server
 - server 崩溃/被杀：sing-box 因 `process_group(0)` 存活，下次启动 re-adopt（`running` 表按 pid 校验），看护按 `meta watch:<port>` 恢复。detached 模式下恢复靠下次写命令懒拉起、无进程监督；需要无人值守时应让 systemd 以 `Type=simple` 单元监督 `serve --foreground` 作为唯一所有者（`KillMode=process` 保证重启清理不误杀被 re-adopt 的 sing-box），不要与 detached 自动拉起混用
 - 运维注意：优雅重启 server 单元（`systemctl --user restart proxytool-server`）会走 SIGTERM→teardown 杀 sing-box 并删运行行，新 server 无可收养，代理会一直停到同步 `restart proxytool.service`（触发单元）重新拉起为止；SIGKILL 崩溃路径不受影响、自动 re-adopt

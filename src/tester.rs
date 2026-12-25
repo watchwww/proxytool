@@ -542,6 +542,7 @@ pub async fn probe_single_node(
         return fail;
     };
     let Ok(mut child) = tokio::process::Command::new(&bin)
+        .kill_on_drop(true)
         .args(["run", "-c", &cfg_path.to_string_lossy()])
         .stdout(std::process::Stdio::from(log_file))
         .stderr(std::process::Stdio::from(log_err))

@@ -55,8 +55,8 @@ pub async fn launch_pairs(
         ));
     }
 
-    let cfg =
-        config_gen::generate_singbox_config(&pairs, &listen, &settings.include, &probe_ports)?;
+    let include = settings.effective_include();
+    let cfg = config_gen::generate_singbox_config(&pairs, &listen, include, &probe_ports)?;
     let cfg_path = run::generate_config_path();
     std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg)?)?;
     say!("已生成 {}", cfg_path.display());
@@ -105,9 +105,12 @@ pub async fn launch_pairs(
         ));
     }
     say!("全部端口就绪");
+    if !include.is_empty() {
+        say!("仅 include 白名单内的站点才经节点，其余直连");
+    }
     for p in ports_vec {
         say!(
-            "  自检: curl -x {} {}（仅 include 白名单内的站点才经节点）",
+            "  自检: curl -x {} {}",
             tester::socks_proxy_url(*p),
             settings.probe_url
         );

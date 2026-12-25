@@ -66,6 +66,7 @@ pub struct Ctx {
     pub jobs: Arc<Mutex<HashMap<u64, JobInfo>>>,
     pub job_seq: AtomicU64,
     pub watches: Arc<Mutex<HashMap<u16, tokio::task::JoinHandle<()>>>>,
+    pub refresh: Mutex<Option<Instant>>,
     pub port_locks: PortLocks,
     /// 本机公网 IP 基线缓存（直连获取）：用于识别"出口 == 本机"的假节点
     pub local_ip: Mutex<Option<(String, Instant)>>,
@@ -158,6 +159,8 @@ impl Ctx {
         let _ = self
             .replace_all(|st| {
                 if let Some(n) = st.nodes.iter_mut().find(|n| n.id == node_id) {
+                    n.alive = true;
+                    n.probed = true;
                     n.delay_ms = stats.delay_ms;
                     n.exit_ip = Some(stats.exit_ip.clone());
                     n.cc = Some(stats.cc.clone());
@@ -188,13 +191,16 @@ impl Ctx {
     pub async fn upsert_nodes(&self, nodes: &[Node]) -> Result<()> {
         let _w = self.write_mu.lock().await;
         let mut next = self.state.read().await.clone();
-        for n in nodes {
-            match next.nodes.iter_mut().find(|x| x.id == n.id) {
-                Some(slot) => *slot = n.clone(),
-                None => next.nodes.push(n.clone()),
+        // 探测与订阅刷新可并行，旧快照不能重新插入刚淘汰的节点。
+        let updates: HashMap<_, _> = nodes.iter().map(|n| (&n.id, n)).collect();
+        let mut changed = Vec::new();
+        for slot in &mut next.nodes {
+            if let Some(n) = updates.get(&slot.id) {
+                slot.clone_from(n);
+                changed.push(slot.clone());
             }
         }
-        self.db.exec(DbOp::UpsertNodes(nodes.to_vec())).await?;
+        self.db.exec(DbOp::UpsertNodes(changed)).await?;
         *self.state.write().await = next;
         Ok(())
     }
@@ -214,6 +220,12 @@ impl Ctx {
         let _w = self.write_mu.lock().await;
         let mut next = self.state.read().await.clone();
         let ports: HashSet<u16> = entries.iter().map(|e| e.port).collect();
+        if entries
+            .iter()
+            .any(|r| !next.nodes.iter().any(|n| n.id == r.node_id))
+        {
+            return Err(anyhow!("待启动节点已被订阅刷新移除"));
+        }
         next.running.retain(|r| !ports.contains(&r.port));
         next.running.extend(entries.iter().cloned());
         // 单条 DbOp 原子落盘：失败则内存整体不换入，不残留半批
@@ -259,24 +271,29 @@ impl Ctx {
     }
 }
 
-/// 提交后台 job：输出重定向到 logs/job.log，完成后回写注册表
-/// 同一时刻只允许一个 job：既避免重复消耗资源，也因为 job.log 是固定名（并发会串写）
+/// 端口操作有独立的互斥锁和日志，允许与耗时的批量任务并行。
+fn port_job(kind: &str) -> bool {
+    matches!(kind, "run" | "stop")
+}
+
 pub async fn spawn_job<F>(ctx: std::sync::Arc<Ctx>, kind: &str, fut: F) -> Result<(u64, PathBuf)>
 where
     F: std::future::Future<Output = Result<()>> + Send + 'static,
 {
     let id = ctx.job_seq.fetch_add(1, Ordering::Relaxed) + 1;
-    // 固定名：同一时刻只允许一个 job（见下方门禁），故可共用且不会串写
-    let log = store::job_log_path();
-    // 单 job 门禁：检查与登记必须在同一次锁持有内完成，否则并发 RPC 可同时穿过门禁
+    let log = if port_job(kind) {
+        store::job_log_path().with_file_name(format!("{kind}-{id}.log"))
+    } else {
+        store::job_log_path()
+    };
     {
         let mut jobs = ctx.jobs.lock().await;
-        if let Some((busy_id, busy_kind)) = jobs.iter().find_map(|(i, j)| {
-            j.running.then(|| (*i, j.kind.clone()))
-        }) {
+        if !port_job(kind)
+            && let Some((id, job)) = jobs.iter().find(|(_, j)| j.running && !port_job(&j.kind))
+        {
             return Err(anyhow!(
-                "已有 job 在运行：{busy_kind}#{busy_id}（日志 {}）；同一时刻只允许一个 job，请等其结束或用 serve --stop 终止",
-                log.display()
+                "已有批量任务 {}#{id} 正在运行，请稍后重试",
+                job.kind
             ));
         }
         jobs.insert(

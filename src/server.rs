@@ -109,12 +109,14 @@ async fn run_foreground() -> Result<()> {
         jobs: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         job_seq: std::sync::atomic::AtomicU64::new(0),
         watches: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        refresh: tokio::sync::Mutex::new(None),
         port_locks: ctx::PortLocks::default(),
         local_ip: tokio::sync::Mutex::new(None),
         write_mu: tokio::sync::Mutex::new(()),
     });
     // re-adopt：running 存活条目按 meta watch 配置恢复看护
     watch::adopt_running(&ctx).await;
+    let updates = tokio::spawn(crate::recovery::periodic_updates(ctx.clone()));
     ctx.set_meta("server.pid", Some(std::process::id().to_string()))
         .await?;
     println!(
@@ -149,6 +151,7 @@ async fn run_foreground() -> Result<()> {
         _ = sighup.recv() => { eprintln!("serve 收到 SIGHUP：当前语义等同停机（reload 未支持）"); }
         _ = shutdown_rx.changed() => {}
     }
+    updates.abort();
     teardown(ctx).await;
     Ok(())
 }
@@ -218,6 +221,7 @@ async fn dispatch(ctx: &Arc<Ctx>, req: &Req) -> (Resp, Option<Action>) {
                     Some(u) => u,
                     None => ctx.settings().await.probe_url,
                 },
+                ..WatchConfig::default()
             };
             match watch::start_watch(ctx, a.port, cfg).await {
                 Ok(()) => (Resp::ok(Value::Null), None),

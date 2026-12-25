@@ -9,6 +9,16 @@ use crate::{config, ipinfo, store, sub, tester};
 use crate::say;
 
 pub async fn sub_update(ctx: &Ctx, subs_path: &std::path::Path, name: Option<String>) -> Result<()> {
+    let mut refresh = ctx.refresh.lock().await;
+    *refresh = Some(std::time::Instant::now());
+    merge_subscriptions(ctx, subs_path, name).await
+}
+
+pub async fn merge_subscriptions(
+    ctx: &Ctx,
+    subs_path: &std::path::Path,
+    name: Option<String>,
+) -> Result<()> {
     let subs = store::load_subs_config(subs_path)?;
     let targets: Vec<(String, String)> = subs
         .into_iter()
@@ -22,7 +32,7 @@ pub async fn sub_update(ctx: &Ctx, subs_path: &std::path::Path, name: Option<Str
     let mut failed: Vec<String> = Vec::new();
     let mut all_nodes = Vec::new();
     for (sub_name, url) in &targets {
-        say!("更新 {sub_name} -> {url}");
+        say!("更新订阅 {sub_name}");
         let parsed = match sub::fetch_subscription(url).await {
             Ok(raw) => {
                 // 解析后已自动去重（uri + ip:port）
@@ -56,12 +66,20 @@ pub async fn sub_update(ctx: &Ctx, subs_path: &std::path::Path, name: Option<Str
     }
     let mut removed = 0usize;
     ctx.replace_all(|st| {
-        let (merged, rm) = merge_subscription_nodes(
-            std::mem::take(&mut st.nodes),
-            all_nodes.clone(),
-            &ok_names,
-        );
+        let active: Vec<_> = st
+            .nodes
+            .iter()
+            .filter(|n| st.running.iter().any(|r| r.node_id == n.id))
+            .cloned()
+            .collect();
+        let (mut merged, rm) =
+            merge_subscription_nodes(std::mem::take(&mut st.nodes), all_nodes, &ok_names);
         removed = rm;
+        for node in active {
+            if !merged.iter().any(|n| n.id == node.id) {
+                merged.push(node);
+            }
+        }
         st.nodes = merged;
         let now = Utc::now();
         for sub_name in &ok_names {

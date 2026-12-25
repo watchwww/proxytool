@@ -301,6 +301,11 @@ pub async fn fallback_candidates(ctx: &crate::ctx::Ctx, filter: &Option<String>)
     }
     if v.is_empty() {
         v = st.nodes;
+        if let Some(f) = filter
+            && let Ok(re) = regex::Regex::new(f)
+        {
+            v.retain(|n| node_matches(n, &re));
+        }
     }
     crate::select::sort_nodes_by_delay(&mut v);
     v

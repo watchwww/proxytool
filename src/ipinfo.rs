@@ -55,6 +55,7 @@ pub fn parse_ip_api(txt: &str) -> Option<(String, String)> {
 pub async fn fetch_my_ip(api_url: &str, timeout_secs: u64) -> anyhow::Result<(String, String)> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(timeout_secs))
+        .no_proxy()
         .user_agent("proxytool/0.1")
         .build()?;
     let txt = client.get(api_url).send().await?.text().await?;

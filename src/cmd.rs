@@ -9,7 +9,9 @@ use crate::probe::{fallback_candidates, streaming_probe_and_serve};
 use crate::proxy::{launch_pairs, restart_running, run_single_with_failover};
 use crate::rpc::{AutoParams, RunParams};
 use crate::select::{
-    describe_running, expand_pid_group, expand_stop_indices, node_matches, parse_ports, pick_next_node, rotate_node_ids, running_node_id, running_ports, select_switch_port, stop_target_ports, validate_strategy, validate_switch_selector,
+    expand_pid_group, expand_stop_indices, node_matches, parse_ports, pick_next_node,
+    rotate_node_ids, running_node_id, running_ports, select_switch_port, stop_target_ports,
+    validate_strategy, validate_switch_selector,
 };
 use crate::watch::{start_watch, stop_watch, SWITCH_MAX_TRIES};
 use crate::{config_gen, run, store, tester};
@@ -33,7 +35,7 @@ pub async fn auto(ctx: &Arc<Ctx>, p: AutoParams) -> Result<()> {
     if p.port == 0 {
         return Err(anyhow!("端口必须在 1..=65535"));
     }
-    // 同端口串行化：guard 存活到 auto 结束；内部接管走 stop_inner 直调（锁不可重入）
+    // 同端口串行化，交给 run 或看护前释放。
     let _port_guard = lock_group(ctx, &ctx.snapshot().await, p.port, &format!("auto#{}", p.port))?;
     // 探测参数以运行期唯一真源（内存 Settings）为缺省，CLI 指定则覆盖
     let settings = ctx.settings().await;
@@ -42,47 +44,42 @@ pub async fn auto(ctx: &Arc<Ctx>, p: AutoParams) -> Result<()> {
         .clone()
         .unwrap_or_else(|| settings.probe_url.clone());
     let probe_timeout = p.probe_timeout.unwrap_or(settings.probe_timeout);
-    // 目标端口已在运行：先实测出口，可用才真正"无需操作"；死节点占端口则接管修复
-    {
-        let st = ctx.snapshot().await;
-        if let Some(r) = st.running.iter().find(|r| r.port == p.port)
-            && run::is_pid_alive(r.pid)
-        {
-            let timeout = settings.probe_timeout;
-            say!("端口 {} 已在运行，先实测 {} ...", p.port, probe_url);
-            // 与看护同判据：目标拒绝该出口只说明该站挡 IP，节点本身可用，不能据此重建
-            match ctx.health_of(p.port, &probe_url, timeout).await {
-                tester::Health::Ok => {
-                    say!("  可用，无需操作:");
-                    say!("{}", describe_running(&st, r));
-                    return Ok(());
-                }
-                tester::Health::TargetRefused => {
-                    say!("  出口可用（{probe_url} 拒绝该出口），无需操作:");
-                    say!("{}", describe_running(&st, r));
-                    return Ok(());
-                }
-                tester::Health::Dead(cause) => {
-                    say!("  不可用（{}），接管修复：停旧后走完整流程", cause.describe());
-                    stop_inner(ctx, Some(p.port), false).await?;
-                }
-                tester::Health::InstanceDown => {
-                    say!("  探针通道不可用，接管修复：停旧后走完整流程");
-                    stop_inner(ctx, Some(p.port), false).await?;
-                }
-                tester::Health::Uncertain(cause) => {
-                    say!(
-                        "  无法判定（{}），接管修复：停旧后走完整流程",
-                        cause.describe()
-                    );
-                    stop_inner(ctx, Some(p.port), false).await?;
-                }
-            }
-        }
-    }
     let subs_path = p
         .subs
         .clone().map_or_else(store::default_subs_path, PathBuf::from);
+    let cfg = WatchConfig {
+        filter: p.filter.clone(),
+        verify_url: probe_url.clone(),
+        skip_update: p.skip_update,
+        subs: Some(subs_path.clone()),
+        name: p.name.clone(),
+    };
+    if let Some(f) = &p.filter {
+        regex::Regex::new(f).map_err(|e| anyhow!("过滤表达式错误：{e}"))?;
+    }
+    // 已有实例交由看护恢复。出口未确认前保留业务端口，避免先停再探测。
+    if let Some(row) = ctx
+        .snapshot()
+        .await
+        .running
+        .iter()
+        .find(|r| r.port == p.port)
+    {
+        let healthy = run::is_pid_alive(row.pid)
+            && matches!(
+                ctx.health_of(p.port, &probe_url, probe_timeout).await,
+                tester::Health::Ok | tester::Health::TargetRefused
+            );
+        if healthy {
+            say!("端口 {} 已就绪", p.port);
+            return start_watch(ctx, p.port, cfg).await;
+        }
+        if settings.auto_recover {
+            say!("端口 {} 尚未通过验证，交由看护恢复", p.port);
+            return start_watch(ctx, p.port, cfg).await;
+        }
+        return Err(anyhow!("端口 {} 已托管但未通过验证", p.port));
+    }
     // auto 链路的 prune 不删失败节点（drop_dead=false），所以没给 keep_top 时它无事可做，直接跳过
     let do_prune = !p.skip_prune && p.keep_top.is_some();
     let total = [!p.skip_update, !p.skip_test, do_prune, !p.skip_probe, true]
@@ -93,7 +90,16 @@ pub async fn auto(ctx: &Arc<Ctx>, p: AutoParams) -> Result<()> {
     if !p.skip_update {
         step += 1;
         say!("== [{step}/{total}] 更新订阅 ==");
-        sub_update(ctx, &subs_path, p.name.clone()).await?;
+        if let Err(e) = sub_update(ctx, &subs_path, p.name.clone()).await {
+            if ctx.state.read().await.nodes.is_empty() && !settings.auto_recover {
+                return Err(e);
+            }
+            say!("订阅更新失败，继续使用缓存：{e:#}");
+        }
+    }
+    if ctx.state.read().await.nodes.is_empty() {
+        drop(_port_guard);
+        return recover_failed_start(ctx, p.port, cfg, anyhow!("没有可用缓存")).await;
     }
     if !p.skip_test {
         step += 1;
@@ -117,8 +123,10 @@ pub async fn auto(ctx: &Arc<Ctx>, p: AutoParams) -> Result<()> {
     step += 1;
     if p.skip_probe {
         say!("== [{step}/{total}] 启动代理 ==");
-        run(
+        drop(_port_guard);
+        return run_with_config(
             ctx,
+            Some(cfg),
             RunParams {
                 port: p.port,
                 count: 1,
@@ -130,31 +138,37 @@ pub async fn auto(ctx: &Arc<Ctx>, p: AutoParams) -> Result<()> {
                 verify_url: Some(probe_url.clone()),
             },
         )
-        .await?;
+        .await;
     } else {
         say!("== [{step}/{total}] 真实探测（有可用即上线，快10%即替换） ==");
         if let Err(e) = streaming_probe_and_serve(ctx, &p).await {
             say!("流式探测未上线任何节点（{e:#}），回退 tcping 候选兜底");
             let ordered = fallback_candidates(ctx, &p.filter).await;
-            run_single_with_failover(ctx, ordered, p.port, p.retries, &probe_url, probe_timeout).await?;
+            if let Err(e) =
+                run_single_with_failover(ctx, ordered, p.port, p.retries, &probe_url, probe_timeout)
+                    .await
+            {
+                drop(_port_guard);
+                return recover_failed_start(ctx, p.port, cfg, e).await;
+            }
         }
     }
-    let cfg = WatchConfig {
-        filter: p.filter.clone(),
-        verify_url: probe_url.clone(),
-    };
     start_watch(ctx, p.port, cfg).await?;
     say!("进入常驻看护（改 config.toml 需 serve --stop 重启生效），失活自动更换");
     Ok(())
 }
 
-/// 启动代理（单或多端口）；启动成功后带看护（失活自动更换）
+pub async fn run(ctx: &Arc<Ctx>, p: RunParams) -> Result<()> {
+    run_with_config(ctx, None, p).await
+}
+
+/// 启动代理（单或多端口），保留 auto 指定的订阅范围。
 #[allow(clippy::too_many_lines, reason = "run 包含端口检查+启动+看护等步骤")]
 #[allow(clippy::cast_possible_truncation, reason = "端口范围已由上文校验 <= u16::MAX")]
-pub async fn run(ctx: &Arc<Ctx>, p: RunParams) -> Result<()> {
+async fn run_with_config(ctx: &Arc<Ctx>, cfg: Option<WatchConfig>, p: RunParams) -> Result<()> {
     validate_strategy(&p.strategy)?;
     let st = ctx.snapshot().await;
-    // 端口冲突检查：已跟踪且进程存活则拒绝
+    // 同端口复用前先确认代理确实可用。
     let ports_vec: Vec<u16> = if let Some(s) = &p.ports {
         parse_ports(s)?
     } else {
@@ -170,14 +184,56 @@ pub async fn run(ctx: &Arc<Ctx>, p: RunParams) -> Result<()> {
         }
         (0..p.count).map(|i| p.port + i as u16).collect()
     };
+    let filter = p
+        .filter
+        .as_deref()
+        .map(regex::Regex::new)
+        .transpose()
+        .map_err(|e| anyhow!("过滤表达式错误：{e}"))?;
+    let settings = ctx.settings().await;
+    let verify_url = p
+        .verify_url
+        .clone()
+        .unwrap_or_else(|| settings.probe_url.clone());
+    let cfg = cfg.unwrap_or_else(|| WatchConfig {
+        filter: p.filter.clone(),
+        verify_url: verify_url.clone(),
+        ..WatchConfig::default()
+    });
     for pv in &ports_vec {
         if let Some(r) = st.running.iter().find(|r| &r.port == pv)
             && run::is_pid_alive(r.pid)
         {
+            if ports_vec.len() == 1
+                && filter.as_ref().is_none_or(|re| {
+                    st.nodes
+                        .iter()
+                        .any(|n| n.id == r.node_id && node_matches(n, re))
+                })
+                && matches!(
+                    ctx.health_of(*pv, &verify_url, settings.probe_timeout)
+                        .await,
+                    tester::Health::Ok | tester::Health::TargetRefused
+                )
+            {
+                say!("端口 {pv} 已就绪，复用现有代理");
+                return start_watch(ctx, *pv, cfg).await;
+            }
             return Err(anyhow!(
                 "端口 {pv} 已在运行 (pid={})，请先 stop --port {pv}",
                 r.pid
             ));
+        }
+    }
+    for port in &ports_vec {
+        if ctx
+            .watches
+            .lock()
+            .await
+            .get(port)
+            .is_some_and(|h| !h.is_finished())
+        {
+            return Err(anyhow!("端口 {port} 已由看护恢复中"));
         }
     }
     // 占锁防并发（guard 存活到 run 结束）
@@ -187,18 +243,14 @@ pub async fn run(ctx: &Arc<Ctx>, p: RunParams) -> Result<()> {
     )?;
     let mut ordered: Vec<Node> = {
         let mut alive: Vec<Node> = st.nodes.iter().filter(|n| n.alive).cloned().collect();
-        if let Some(f) = &p.filter {
-            let re = regex::Regex::new(f).map_err(|e| anyhow!("filter regex {e}"))?;
+        if let Some(re) = filter {
             alive.retain(|n| node_matches(n, &re));
             if alive.is_empty() {
-                return Err(anyhow!("过滤后无可用节点"));
+                alive.extend(st.nodes.iter().filter(|n| node_matches(n, &re)).cloned());
             }
         }
-        if alive.is_empty() {
+        if alive.is_empty() && p.filter.is_none() {
             alive.clone_from(&st.nodes);
-            if alive.is_empty() {
-                return Err(anyhow!("无节点"));
-            }
         }
         // 默认 score：按 node_score（速度为主、延迟折算）降序；只有显式指定
         // least-latency 才按裸延迟排——延迟最低的节点常常吞吐很差
@@ -228,12 +280,6 @@ pub async fn run(ctx: &Arc<Ctx>, p: RunParams) -> Result<()> {
         use rand::seq::SliceRandom;
         ordered.shuffle(&mut rand::rng());
     }
-    // 验证目标：CLI 指定优先，否则取运行期配置
-    let settings = ctx.settings().await;
-    let verify_url = p
-        .verify_url
-        .clone()
-        .unwrap_or_else(|| settings.probe_url.clone());
     let result = if ports_vec.len() == 1 {
         let timeout = settings.probe_timeout;
         run_single_with_failover(ctx, ordered, ports_vec[0], p.retries, &verify_url, timeout).await
@@ -247,31 +293,59 @@ pub async fn run(ctx: &Arc<Ctx>, p: RunParams) -> Result<()> {
         launch_pairs(ctx, &selected, &ports_vec).await?;
         Ok(())
     };
-    result?;
+    if let Err(e) = result {
+        drop(_port_guard);
+        return recover_failed_start(ctx, ports_vec[0], cfg, e).await;
+    }
     // 与 auto 一致：端口默认带看护（失活自动更换，参数写 meta 供 serve 重启恢复）
     for pv in &ports_vec {
-        let cfg = WatchConfig {
-            filter: p.filter.clone(),
-            verify_url: verify_url.clone(),
-        };
-        start_watch(ctx, *pv, cfg).await?;
+        start_watch(ctx, *pv, cfg.clone()).await?;
     }
     say!("进入常驻看护（改 config.toml 需 serve --stop 重启生效），失活自动更换");
     Ok(())
 }
 
+async fn recover_failed_start(
+    ctx: &Arc<Ctx>,
+    port: u16,
+    cfg: WatchConfig,
+    error: anyhow::Error,
+) -> Result<()> {
+    if !ctx.settings().await.auto_recover
+        || tester::singbox_bin().is_none()
+        || !run::are_ports_free(&[port, config_gen::probe_port(port)]).await
+    {
+        return Err(error);
+    }
+    say!("快速启动失败（{error}），持续探测并恢复端口 {port}");
+    crate::watch::recover_start(ctx, port, cfg).await
+}
+
 /// 停止代理（--port 单停 / --all 全停），联动停看护
-/// 入口先占目标端口锁再进核心；auto 内部已持锁，走 `stop_inner` 直调
+/// 先锁住运行端口和仍在恢复的端口。
 pub async fn stop(ctx: &Ctx, port: Option<u16>, all: bool) -> Result<()> {
-    let lock_ports = {
-        let st = ctx.snapshot().await;
-        stop_target_ports(&st.running, port, all).unwrap_or_default()
-    };
+    let st = ctx.snapshot().await;
+    let mut lock_ports = stop_target_ports(&st.running, port, all).unwrap_or_default();
+    let pending: Vec<_> = ctx
+        .watches
+        .lock()
+        .await
+        .keys()
+        .copied()
+        .filter(|p| (all || Some(*p) == port) && !st.running.iter().any(|r| r.port == *p))
+        .collect();
+    lock_ports.extend(&pending);
     let _guard = if lock_ports.is_empty() {
         None
     } else {
         Some(ctx.acquire_ports(&lock_ports, "stop")?)
     };
+    for p in &pending {
+        stop_watch(ctx, *p).await?;
+    }
+    if !pending.is_empty() && (st.running.is_empty() || !all) {
+        return Ok(());
+    }
     stop_inner(ctx, port, all).await
 }
 

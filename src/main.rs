@@ -11,6 +11,7 @@ mod joblog;
 mod model;
 mod probe;
 mod proxy;
+mod recovery;
 mod rpc;
 mod run;
 mod select;

@@ -201,7 +201,7 @@ pub struct RunParams {
     pub strategy: String,
     #[arg(long)]
     pub filter: Option<String>,
-    /// 单端口失败自动顺延的最多尝试数（多端口不适用）
+    /// 单端口快速启动尝试数，耗尽后按配置进入持续恢复
     #[arg(long, default_value_t = 3)]
     pub retries: usize,
     /// 启动后自验证的目标 URL（单端口）；缺省读 config.toml 的 `probe_url`

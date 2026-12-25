@@ -228,6 +228,12 @@ pub struct AppState {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WatchConfig {
     #[serde(default)]
+    pub skip_update: bool,
+    #[serde(default)]
+    pub subs: Option<std::path::PathBuf>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
     pub filter: Option<String>,
     #[serde(default)]
     pub verify_url: String,
@@ -256,6 +262,21 @@ pub fn watch_status_key(port: u16) -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default = "default_enabled")]
+    pub auto_recover: bool,
+    #[serde(default = "default_recover_retry_secs")]
+    pub recover_retry_secs: u64,
+    #[serde(default = "default_recover_max_retry_secs")]
+    pub recover_max_retry_secs: u64,
+    #[serde(default = "default_enabled")]
+    pub auto_update: bool,
+    #[serde(default = "default_update_interval_hours")]
+    pub update_interval_hours: u64,
+    #[serde(default = "default_enabled")]
+    pub update_on_exhausted: bool,
+    #[serde(default = "default_update_cooldown_secs")]
+    pub update_cooldown_secs: u64,
+
     pub test_concurrency: usize,
     pub page_size: usize,
     pub ip_api_url: String,
@@ -283,10 +304,43 @@ pub struct Settings {
     pub probe_timeout: u64,
     #[serde(default = "default_probe_url")]
     pub probe_url: String,
+    /// 默认代理全部流量，开启后使用下方列表。
+    #[serde(default)]
+    pub include_enabled: bool,
     /// include 模式：域名/IP(CIDR) 列表，命中才走代理，其余直连；空 = 关闭（全部走代理）
     /// 条目语法：`172.64.128.0/20`（CIDR）、`github.com` 与 `*.github.com`（等价的后缀匹配）
     #[serde(default)]
     pub include: Vec<String>,
+}
+
+const fn default_enabled() -> bool {
+    true
+}
+
+fn default_recover_retry_secs() -> u64 {
+    10
+}
+
+fn default_recover_max_retry_secs() -> u64 {
+    300
+}
+
+fn default_update_interval_hours() -> u64 {
+    6
+}
+
+fn default_update_cooldown_secs() -> u64 {
+    300
+}
+
+impl Settings {
+    pub fn effective_include(&self) -> &[String] {
+        if self.include_enabled {
+            &self.include
+        } else {
+            &[]
+        }
+    }
 }
 
 fn default_listen_addr() -> String {
@@ -350,6 +404,14 @@ impl Default for Settings {
             probe_concurrency: default_probe_concurrency(),
             probe_timeout: default_probe_timeout(),
             probe_url: default_probe_url(),
+            auto_recover: default_enabled(),
+            recover_retry_secs: default_recover_retry_secs(),
+            recover_max_retry_secs: default_recover_max_retry_secs(),
+            auto_update: default_enabled(),
+            update_interval_hours: default_update_interval_hours(),
+            update_on_exhausted: default_enabled(),
+            update_cooldown_secs: default_update_cooldown_secs(),
+            include_enabled: false,
             include: Vec::new(),
         }
     }
