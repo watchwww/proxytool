@@ -172,7 +172,7 @@ async fn supervise(ctx: Arc<Ctx>, port: u16, cfg: WatchConfig, mut ready: Option
         } else if !settings.auto_recover {
             return;
         }
-        match recovery::recover(&ctx, port, &cfg, failures as usize, running.as_ref()).await {
+        match recovery::recover(&ctx, port, &cfg, running.as_ref()).await {
             Ok(true) => {
                 failures = 0;
                 misses = 0;
@@ -190,10 +190,13 @@ async fn supervise(ctx: Arc<Ctx>, port: u16, cfg: WatchConfig, mut ready: Option
                     let _ = tx.send(());
                 }
             }
-            result => {
-                if let Err(e) = result {
-                    say!("端口 {port} 恢复失败：{e:#}");
-                }
+            Ok(false) => {
+                // 本轮已探测并推进到下一批节点，保持短间隔继续扫描；只有实际错误才指数退避。
+                failures = failures.max(1);
+                push_watch_status(&ctx, port, false, misses).await;
+            }
+            Err(e) => {
+                say!("端口 {port} 恢复失败：{e:#}");
                 failures = failures.saturating_add(1);
                 push_watch_status(&ctx, port, false, misses).await;
             }

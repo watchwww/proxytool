@@ -51,7 +51,7 @@ watch_cooldown_secs = 60
 # 流式替换阈值：新节点速度超出现役该倍率才替换
 replace_speed_ratio = 1.10
 
-# 单端口快速启动失败后持续恢复，间隔按倍数增长至上限
+# 单端口故障恢复：逐批扫描无候选时保持短间隔推进，实际错误才按倍数退避至上限
 auto_recover = true
 recover_retry_secs = 10
 recover_max_retry_secs = 300
