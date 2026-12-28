@@ -122,6 +122,26 @@ async def trace_connections(pipe, local, log):
         transport.close()
 
 
+def existing_agy_processes():
+    """列出不属于本次探针的 agy 进程（只记录 pid 与可执行路径）。"""
+    found = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid in (os.getpid(), os.getppid()):
+            continue
+        try:
+            comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+            exe = os.readlink(entry / "exe")
+        except OSError:
+            continue
+        lower = exe.lower()
+        if comm == "agy" or "antigravity" in lower or lower.endswith("/agy"):
+            found.append((pid, exe))
+    return found
+
+
 async def run(args, log):
     seq = itertools.count(1)
     async with await asyncio.start_server(
@@ -148,8 +168,10 @@ async def run(args, log):
                 "strace",
                 "-f",
                 "-qq",
+                "-s",
+                "0",
                 "-e",
-                "trace=connect",
+                "trace=connect,sendto,sendmsg,sendmmsg",
                 "-o",
                 f"/dev/fd/{wr}",
                 *cmd,
@@ -157,8 +179,10 @@ async def run(args, log):
             trace = asyncio.create_task(
                 trace_connections(os.fdopen(rd, "rb"), local, log)
             )
+        for pid, exe in existing_agy_processes():
+            log(f"警告 发现其他 agy 进程 pid={pid} exe={exe}，其请求不在本次跟踪范围")
         log(
-            f"开始 本地探针={local} 上游={LOOPBACK}:{args.port} 观察其他连接={bool(trace)}"
+            f"开始 本地探针={local} 上游={LOOPBACK}:{args.port} 观察其他连接={trace is not None} 跟踪=connect/sendto/sendmsg/sendmmsg"
         )
         try:
             proc = await asyncio.create_subprocess_exec(*cmd, env=env, pass_fds=fds)

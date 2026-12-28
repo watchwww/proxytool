@@ -27,6 +27,18 @@ assert (
     probe.destination('12 connect(7, {sa_family=AF_UNIX, sun_path="/tmp/private"}, 16)')
     is None
 )
+assert (
+    probe.destination(
+        '12 sendto(7, "x", 1, 0, {sa_family=AF_INET, sin_port=htons(53), sin_addr=inet_addr("8.8.8.8")}, 16) = 1'
+    )
+    == "8.8.8.8:53"
+)
+assert (
+    probe.destination(
+        '12 sendmsg(7, {msg_name={sa_family=AF_INET6, sin6_port=htons(443), inet_pton(AF_INET6, "2001:db8::1", &sin6_addr)}, msg_namelen=28}, 0) = 1'
+    )
+    == "[2001:db8::1]:443"
+)
 
 
 async def test():

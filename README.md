@@ -123,15 +123,15 @@ sudo scripts/migrate-systemd.sh --rollback
 先使用进程级代理，无需修改系统路由。在仓库根目录执行以下命令。
 
 ```bash
-PROXYTOOL_PORT=11808 scripts/agy-proxy.sh  # 本次会话及子进程，默认端口为 10808
+scripts/agy-proxy.sh                        # 本次会话及子进程，默认端口为 11808（可用 PROXYTOOL_PORT 覆盖）
 scripts/agy-probe.py                     # 交互式登录，默认上游 11808
-scripts/agy-probe.py --port 10808         # 对照新版
+scripts/agy-probe.py --port 10808         # 指定其他上游端口
 scripts/agy-probe.py --session            # 从 agy 交互主界面登录，继续跟踪该会话
 ```
 
 两个脚本都使用 `agy --no-server`，避免复用启动时没有代理变量的共享服务。登录探针默认使用 `login --no-browser`，按提示在本机浏览器登录，授权码只输入 agy 终端。可选 `--browser` 让 agy 打开浏览器，或 `--status` 仅检查状态。
 
-探针在回环地址临时监听，仅转发 HTTP CONNECT。按次写入 `target/agy-probe/*.log`，权限 0600，记录时间、目标主机与端口、上游 CONNECT 状态、双向字节数、进程退出码。可用时通过 strace 观察 agy 进程树的其他 connect 地址，系统禁止 ptrace 时使用 `--no-trace`。其他连接可能是本地通信、DNS 或直连尝试，EINPROGRESS 只表示非阻塞建连中。日志不保存终端内容、完整 URL、请求头或正文。独立浏览器不在默认观察范围内，CONNECT 200 只能证明隧道已建立，无法说明 OAuth 请求是否成功。
+探针在回环地址临时监听，仅转发 HTTP CONNECT。按次写入 `target/agy-probe/*.log`，权限 0600，记录时间、目标主机与端口、上游 CONNECT 状态、双向字节数、进程退出码。可用时通过 strace 跟踪 agy 进程树的 `connect/sendto/sendmsg/sendmmsg`，捕获不读 proxy 变量的子进程直连（TCP 与 UDP）及其他连接地址；若已有其他 agy 进程在运行会记录警告。系统禁止 ptrace 时使用 `--no-trace`。其他连接可能是本地通信、DNS 或直连尝试，EINPROGRESS 只表示非阻塞建连中。日志不保存终端内容、完整 URL、请求头或正文。独立浏览器不在默认观察范围内，CONNECT 200 只能证明隧道已建立，无法说明 OAuth 请求是否成功。
 
 ## TUN 透明代理（可选）
 
