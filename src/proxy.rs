@@ -1,20 +1,19 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use std::collections::HashSet;
 
 use crate::ctx::Ctx;
 use crate::model::{AppState, Node, RunningProxy};
 use crate::run::Launched;
+use crate::say;
 use crate::select::resolve_mapped_nodes;
 use crate::{config_gen, run, tester};
-use crate::say;
 
 /// 单次启动 pairs 并落盘运行态；端口未就绪则 kill 清理后返回 Err（调用方决定是否顺延）
-#[allow(clippy::too_many_lines, reason = "启动流程含端口检查+配置生成+进程启动+就绪探测，拆分增加状态传递成本")]
-pub async fn launch_pairs(
-    ctx: &Ctx,
-    selected: &[Node],
-    ports_vec: &[u16],
-) -> Result<Launched> {
+#[allow(
+    clippy::too_many_lines,
+    reason = "启动流程含端口检查+配置生成+进程启动+就绪探测，拆分增加状态传递成本"
+)]
+pub async fn launch_pairs(ctx: &Ctx, selected: &[Node], ports_vec: &[u16]) -> Result<Launched> {
     let pairs: Vec<(&Node, u16)> = selected
         .iter()
         .zip(ports_vec.iter())
@@ -35,7 +34,10 @@ pub async fn launch_pairs(
     }
 
     // 探针通道端口与业务端口同属一个实例：占用检查、就绪等待、退出清理都要带上
-    let probe_ports: Vec<u16> = ports_vec.iter().map(|p| config_gen::probe_port(*p)).collect();
+    let probe_ports: Vec<u16> = ports_vec
+        .iter()
+        .map(|p| config_gen::probe_port(*p))
+        .collect();
     let all_ports: Vec<u16> = ports_vec
         .iter()
         .chain(probe_ports.iter())
@@ -271,18 +273,18 @@ pub async fn run_single_with_failover(
     let ports_vec = vec![port];
     let mut queue: std::collections::VecDeque<Node> = ordered.into_iter().collect();
     let max_tries = retries.max(1);
+    let mut fallback = None;
     let mut attempts = 0;
-    loop {
-        let Some(node) = queue.pop_front() else {
-            return Err(anyhow!("候选节点耗尽，代理启动失败"));
-        };
+    while attempts < max_tries
+        && let Some(node) = queue.pop_front()
+    {
         attempts += 1;
-        if attempts > max_tries {
-            return Err(anyhow!("已尝试 {max_tries} 个候选，均失败"));
-        }
         say!(
             "尝试 {attempts}/{max_tries}: [{}] {}:{} {}ms",
-            node.sub, node.addr, node.port, node.delay_ms
+            node.sub,
+            node.addr,
+            node.port,
+            node.delay_ms
         );
         let launched = match launch_pairs(ctx, std::slice::from_ref(&node), &ports_vec).await {
             Ok(l) => l,
@@ -294,14 +296,20 @@ pub async fn run_single_with_failover(
         if launched.pid == 0 {
             return Err(anyhow!("未找到 sing-box，无法验证，已生成配置"));
         }
-        // 与看护同判据：出口可用即算启动成功，目标站拒绝该出口不标死节点
+        // 质量不足的节点留作兜底，继续尝试剩余候选。
         match ctx.health_of(port, verify_url, timeout).await {
             tester::Health::Ok => {
                 say!("验证通过: {verify_url} 可达，代理就绪");
                 return Ok(());
             }
-            tester::Health::TargetRefused => {
-                say!("验证通过（出口可用，{verify_url} 拒绝该出口），代理就绪");
+            tester::Health::Degraded | tester::Health::TargetRefused => {
+                if attempts < max_tries && !queue.is_empty() {
+                    say!("目标未达质量要求，尝试下一节点");
+                    fallback.get_or_insert(node);
+                    discard_attempt(ctx, port, &launched).await;
+                    continue;
+                }
+                say!("目标未达质量要求，仅作兜底");
                 return Ok(());
             }
             tester::Health::Dead(cause) => {
@@ -316,6 +324,12 @@ pub async fn run_single_with_failover(
             }
         }
     }
+    if let Some(node) = fallback
+        && launch_fresh(ctx, &node, port, verify_url, timeout).await?
+    {
+        return Ok(());
+    }
+    Err(anyhow!("已尝试 {attempts} 个候选，均失败"))
 }
 
 /// 单节点全新上线并验证；验证失败标死清理返回 false
@@ -342,8 +356,8 @@ pub async fn launch_fresh(
             say!("   验证通过: {verify_url} 可达");
             Ok(true)
         }
-        tester::Health::TargetRefused => {
-            say!("   验证通过（出口可用，{verify_url} 拒绝该出口）");
+        tester::Health::Degraded | tester::Health::TargetRefused => {
+            say!("   仅出口可用，暂作兜底");
             Ok(true)
         }
         tester::Health::Dead(cause) => {
@@ -374,6 +388,9 @@ pub async fn replace_live(
     // 锚点：切换前的整组运行行（回滚用）
     let (anchor, group) = {
         let st = ctx.snapshot().await;
+        if !st.nodes.iter().any(|n| n.id == new_id) {
+            return Ok(false);
+        }
         if !st.running.iter().any(|r| r.port == port) {
             say!("   端口运行态已消失，取消替换");
             return Ok(false);
@@ -396,43 +413,29 @@ pub async fn replace_live(
         rollback_mapping(ctx, &anchor).await;
         let snap = ctx.snapshot().await;
         stop_running_processes(&snap, &group).await;
-        if let Err(e2) = relaunch_from_running(ctx, &group).await {
-            say!("   回退也失败: {e2:#}");
-        }
+        relaunch_from_running(ctx, &group).await?;
         // 起不来是本次切换的问题（端口/进程），不是节点不可用，不标死
         return Ok(false);
     }
     match ctx.health_of(port, verify_url, timeout).await {
         tester::Health::Ok => {
             say!("   替换验证通过: {verify_url} 可达");
-            Ok(true)
-        }
-        // 目标拒绝新出口不等于新节点不可用，留在节点上，不回退
-        tester::Health::TargetRefused => {
-            say!("   替换验证通过（出口可用，{verify_url} 拒绝该出口）");
-            Ok(true)
+            return Ok(true);
         }
         tester::Health::Dead(cause) => {
             say!("   {}，回退旧节点", cause.describe());
             let _ = ctx.mark_dead(new_id).await;
-            rollback_mapping(ctx, &anchor).await;
-            let snap = ctx.snapshot().await;
-            stop_running_processes(&snap, &group).await;
-            if let Err(e2) = relaunch_from_running(ctx, &group).await {
-                say!("   回退也失败: {e2:#}");
-            }
-            Ok(false)
         }
-        // 判据失效或实例没起来：无法断言新节点不可用，保守回退旧节点但不标死
-        tester::Health::InstanceDown | tester::Health::Uncertain(_) => {
-            say!("   实例未就绪或判据失效，保守回退旧节点（不标死新节点）");
-            rollback_mapping(ctx, &anchor).await;
-            let snap = ctx.snapshot().await;
-            stop_running_processes(&snap, &group).await;
-            if let Err(e2) = relaunch_from_running(ctx, &group).await {
-                say!("   回退也失败: {e2:#}");
-            }
-            Ok(false)
+        tester::Health::Degraded
+        | tester::Health::TargetRefused
+        | tester::Health::InstanceDown
+        | tester::Health::Uncertain(_) => {
+            say!("   新节点质量不足或无法验证，回退旧节点");
         }
     }
+    rollback_mapping(ctx, &anchor).await;
+    let snap = ctx.snapshot().await;
+    stop_running_processes(&snap, &group).await;
+    relaunch_from_running(ctx, &group).await?;
+    Ok(false)
 }

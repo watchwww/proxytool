@@ -21,9 +21,8 @@ mod sub;
 mod tester;
 mod watch;
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
@@ -56,7 +55,7 @@ enum Commands {
         #[command(flatten)]
         opts: rpc::PruneParams,
     },
-    /// 本机公网 IP（对照组，直连执行不依赖 server）
+    /// 本机公网 IP（本机网络视角直连执行；配置经 server 读取）
     Myip {
         #[arg(long, default_value_t = 10)]
         timeout: u64,
@@ -66,7 +65,7 @@ enum Commands {
         #[command(flatten)]
         opts: rpc::ProbeParams,
     },
-    /// 列表（直读）
+    /// 列表（经 RPC 读取）
     List {
         #[arg(long, default_value = "delay")]
         sort: String,
@@ -88,7 +87,7 @@ enum Commands {
         #[command(flatten)]
         opts: rpc::RunParams,
     },
-    /// 状态（直读）
+    /// 状态（经 RPC 读取）
     Status {
         #[arg(long, default_value_t = false)]
         json: bool,
@@ -103,7 +102,7 @@ enum Commands {
         #[command(flatten)]
         opts: rpc::SwitchParams,
     },
-    /// 导出（直读）
+    /// 导出（经 RPC 读取）
     Export {
         #[arg(long, default_value = "uri")]
         format: String,
@@ -139,18 +138,19 @@ enum SubCmd {
     },
 }
 
-#[allow(clippy::ref_option, reason = "CLI struct 的 subs 字段是 Option<String>，保持一致")]
-#[allow(clippy::option_if_let_else, reason = "if-let 比 map_or_else 更清晰")]
-fn resolve_subs_path(cli_subs: &Option<String>) -> PathBuf {
-    if let Some(p) = cli_subs {
-        PathBuf::from(p)
-    } else {
-        store::default_subs_path()
-    }
-}
-
 async fn run_cmd<T: serde::Serialize>(cmd: &str, args: T, follow: bool) -> Result<()> {
     client::run_job(cmd, serde_json::to_value(args)?, follow).await
+}
+
+/// 同步只读 RPC；server 不可用时直接报错（不自动拉起，避免 read 命令产生副作用）
+async fn rpc_read(cmd: &str, args: serde_json::Value) -> Result<serde_json::Value> {
+    let resp = client::call_direct(cmd, args)
+        .await
+        .map_err(|e| anyhow!("{cmd} 读取失败（server 未运行或不可达）: {e}"))?;
+    if !resp.ok {
+        return Err(anyhow!(resp.error.unwrap_or_else(|| format!("{cmd} 失败"))));
+    }
+    Ok(resp.data.unwrap_or_default())
 }
 
 #[tokio::main]
@@ -159,20 +159,18 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let cli = Cli::parse();
-    let subs_abs = resolve_subs_path(&cli.subs).to_string_lossy().to_string();
     match cli.command {
-        Commands::Serve {
-            foreground,
-            stop,
-        } => server::serve(foreground, stop, cli.subs.clone()).await?,
+        Commands::Serve { foreground, stop } => {
+            server::serve(foreground, stop, cli.subs.clone()).await?
+        }
         Commands::Sub { cmd } => match cmd {
-            SubCmd::List => handle_sub_list(&cli.subs)?,
+            SubCmd::List => handle_sub_list(cli.subs.clone()).await?,
             SubCmd::Update { name } => {
                 run_cmd(
                     "sub.update",
                     rpc::SubUpdateParams {
                         name,
-                        subs: Some(subs_abs),
+                        subs: cli.subs.clone(),
                     },
                     true,
                 )
@@ -191,13 +189,13 @@ async fn main() -> Result<()> {
             sort,
             alive_only,
             json,
-        } => handle_list(sort, alive_only, json)?,
+        } => handle_list(sort, alive_only, json).await?,
         Commands::Auto { follow, mut opts } => {
-            opts.subs = Some(subs_abs);
+            opts.subs = cli.subs.clone();
             run_cmd("auto", &opts, follow).await?;
         }
         Commands::Run { opts } => run_cmd("run", opts, true).await?,
-        Commands::Status { json } => handle_status(json)?,
+        Commands::Status { json } => handle_status(json).await?,
         Commands::Stop { opts } => run_cmd("stop", opts, true).await?,
         Commands::Switch { opts } => {
             run_cmd("switch", opts, true).await?;
@@ -206,7 +204,7 @@ async fn main() -> Result<()> {
             format,
             alive_only,
             output,
-        } => handle_export(format, alive_only, output)?,
+        } => handle_export(format, alive_only, output).await?,
         Commands::Ipinfo { opts } => {
             run_cmd("ipinfo", opts, true).await?;
         }
@@ -214,24 +212,31 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::ref_option, reason = "与 resolve_subs_path 签名对齐")]
-fn handle_sub_list(cli_subs: &Option<String>) -> Result<()> {
-    let subs = store::load_subs_config(&resolve_subs_path(cli_subs))?;
-    let st = store::load_state()?;
-    for (name, url) in subs {
-        let updated = st
-            .subs
-            .iter()
-            .find(|s| s.name == name)
-            .and_then(|s| s.updated_at);
-        println!("{name} -> {url} updated:{updated:?}");
+#[derive(serde::Deserialize)]
+struct SubListEntry {
+    name: String,
+    url: String,
+    updated_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+async fn handle_sub_list(subs: Option<String>) -> Result<()> {
+    let data = rpc_read("sub.list", serde_json::json!({ "subs": subs })).await?;
+    let list: Vec<SubListEntry> = serde_json::from_value(data)?;
+    for entry in list {
+        println!(
+            "{} -> {} updated:{:?}",
+            entry.name, entry.url, entry.updated_at
+        );
     }
     Ok(())
 }
 
 async fn handle_myip(timeout: u64) -> Result<()> {
-    let st = store::load_state()?;
-    let api = st.settings.ip_api_url.clone();
+    // 网络请求保留在 CLI 本地执行（反映调用者当前网络视角，TUN 开启时即实际出口）；
+    // 仅配置读取走 RPC，保持 server 为数据唯一所有者
+    let settings_value = rpc_read("settings.get", serde_json::Value::Null).await?;
+    let settings: model::Settings = serde_json::from_value(settings_value)?;
+    let api = settings.ip_api_url;
     println!("查询本机公网 IP -> {api}");
     match ipinfo::fetch_my_ip(&api, timeout).await {
         Ok((ip, cc)) => println!("本机: ip={ip} cc={cc}"),
@@ -240,11 +245,14 @@ async fn handle_myip(timeout: u64) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::needless_pass_by_value, reason = "CLI 参数来自 clap 解析，owned String 无需优化")]
-#[allow(clippy::redundant_clone, reason = "后续 retain/match 需要 owned Vec，clone 无法避免")]
-fn handle_list(sort: String, alive_only: bool, json: bool) -> Result<()> {
-    let st = store::load_state()?;
-    let mut nodes = st.nodes.clone();
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI 参数来自 clap 解析，owned String 无需优化"
+)]
+async fn handle_list(sort: String, alive_only: bool, json: bool) -> Result<()> {
+    let state_value = rpc_read("state.get", serde_json::Value::Null).await?;
+    let st: model::AppState = serde_json::from_value(state_value)?;
+    let mut nodes = st.nodes;
     if alive_only {
         nodes.retain(|n| n.alive);
     }
@@ -283,8 +291,9 @@ fn handle_list(sort: String, alive_only: bool, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn handle_status(json: bool) -> Result<()> {
-    let st = store::load_state()?;
+async fn handle_status(json: bool) -> Result<()> {
+    let state_value = rpc_read("state.get", serde_json::Value::Null).await?;
+    let st: model::AppState = serde_json::from_value(state_value)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&st)?);
         return Ok(());
@@ -315,11 +324,13 @@ fn handle_status(json: bool) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::needless_pass_by_value, reason = "CLI 参数来自 clap 解析，owned String 无需优化")]
-#[allow(clippy::redundant_clone, reason = "后续 retain 需要 owned Vec")]
-fn handle_export(format: String, alive_only: bool, output: Option<String>) -> Result<()> {
-    let st = store::load_state()?;
-    let mut nodes = st.nodes.clone();
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "CLI 参数来自 clap 解析，owned String 无需优化"
+)]
+async fn handle_export(format: String, alive_only: bool, output: Option<String>) -> Result<()> {
+    let nodes_value = rpc_read("export.get", serde_json::Value::Null).await?;
+    let mut nodes: Vec<model::Node> = serde_json::from_value(nodes_value)?;
     if alive_only {
         nodes.retain(|n| n.alive);
     }
@@ -394,9 +405,14 @@ mod cli_tests {
 
     #[test]
     fn test_run_parses_multi_ports() {
-        let cli =
-            Cli::try_parse_from(["proxytool", "run", "--ports", "10808,10809", "--distinct-cc"])
-                .unwrap();
+        let cli = Cli::try_parse_from([
+            "proxytool",
+            "run",
+            "--ports",
+            "10808,10809",
+            "--distinct-cc",
+        ])
+        .unwrap();
         match cli.command {
             Commands::Run { opts } => {
                 assert_eq!(opts.ports.as_deref(), Some("10808,10809"));

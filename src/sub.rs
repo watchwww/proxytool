@@ -42,21 +42,37 @@ fn git_cache_key(repo: &str) -> String {
     let s = s.split_once('@').map_or(s, |(_, host)| host);
     let s = s.strip_suffix(".git").unwrap_or(s);
     s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-') { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
 /// 本地缓存仓库：只拉目标 ref 的树（blob:none），再按需取单个文件
 async fn fetch_git_spec(spec: &str) -> Result<String> {
     let (repo, git_ref, path) = parse_git_spec(spec)?;
-    let dir = store::data_dir().join("git-cache").join(git_cache_key(repo));
+    let dir = store::data_dir()
+        .join("git-cache")
+        .join(git_cache_key(repo));
     std::fs::create_dir_all(&dir)?;
     let dir_s = dir.to_string_lossy().into_owned();
     // init 幂等；直接对 URL fetch，无需维护 remote
     run_git(&["init", "--quiet", dir_s.as_str()]).await?;
     let rev = git_ref.unwrap_or("HEAD");
     run_git(&[
-        "-C", dir_s.as_str(), "fetch", "--quiet", "--depth", "1", "--filter=blob:none", repo, rev,
+        "-C",
+        dir_s.as_str(),
+        "fetch",
+        "--quiet",
+        "--depth",
+        "1",
+        "--filter=blob:none",
+        repo,
+        rev,
     ])
     .await?;
     let object = format!("FETCH_HEAD:{path}");
@@ -201,7 +217,10 @@ pub fn parse_subscription_content(raw: &str, sub: &str) -> (Vec<Node>, DedupStat
         .filter(|n| !crate::config::is_bogus_endpoint(&n.addr, n.port))
         .collect();
     if nodes.len() < before_bogus {
-        say!("已过滤畸形节点 {} 个（内网地址/端口 0）", before_bogus - nodes.len());
+        say!(
+            "已过滤畸形节点 {} 个（内网地址/端口 0）",
+            before_bogus - nodes.len()
+        );
     }
     let stats = DedupStats {
         raw: raw_count,
@@ -238,8 +257,20 @@ mod tests {
         // UDP 系与 TCP 系共存同端口：不得合并
         let nodes = vec![
             mk("1.1.1.1", 443, "vless://a@1.1.1.1:443#1"),
-            Node::new("1", NodeType::Trojan, "1.1.1.1", 443, "trojan://b@1.1.1.1:443#2"),
-            Node::new("1", NodeType::Hysteria2, "1.1.1.1", 443, "hysteria2://c@1.1.1.1:443#3"),
+            Node::new(
+                "1",
+                NodeType::Trojan,
+                "1.1.1.1",
+                443,
+                "trojan://b@1.1.1.1:443#2",
+            ),
+            Node::new(
+                "1",
+                NodeType::Hysteria2,
+                "1.1.1.1",
+                443,
+                "hysteria2://c@1.1.1.1:443#3",
+            ),
         ];
         let (out, removed) = dedup_by_endpoint(nodes);
         assert_eq!(out.len(), 3);
@@ -309,7 +340,13 @@ mod tests {
 
     #[test]
     fn test_git_cache_key_strips_scheme_user_and_dot_git() {
-        assert_eq!(git_cache_key("ssh://git@github.com/u/r.git"), "github.com_u_r");
-        assert_eq!(git_cache_key("ssh://github.com:22/u/r"), "github.com_22_u_r");
+        assert_eq!(
+            git_cache_key("ssh://git@github.com/u/r.git"),
+            "github.com_u_r"
+        );
+        assert_eq!(
+            git_cache_key("ssh://github.com:22/u/r"),
+            "github.com_22_u_r"
+        );
     }
 }

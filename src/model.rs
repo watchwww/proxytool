@@ -189,7 +189,12 @@ pub fn expand_date_template(url: &str, now: NaiveDate) -> String {
         };
         let inner = &after[..end];
         if inner.contains("yyyy") || inner.contains("MM") || inner.contains("dd") {
-            out.push_str(&inner.replace("yyyy", &y).replace("MM", &m).replace("dd", &d));
+            out.push_str(
+                &inner
+                    .replace("yyyy", &y)
+                    .replace("MM", &m)
+                    .replace("dd", &d),
+            );
         } else {
             out.push('{');
             out.push_str(inner);
@@ -311,6 +316,10 @@ pub struct Settings {
     /// 条目语法：`172.64.128.0/20`（CIDR）、`github.com` 与 `*.github.com`（等价的后缀匹配）
     #[serde(default)]
     pub include: Vec<String>,
+    /// 出口国家白名单（ISO 两字母国家码，如 `["JP"]`）；空 = 不限国家
+    /// 未测出国家（`cc` 为空）的节点在开启过滤后不会被选中
+    #[serde(default)]
+    pub countries: Vec<String>,
 }
 
 const fn default_enabled() -> bool {
@@ -413,6 +422,7 @@ impl Default for Settings {
             update_cooldown_secs: default_update_cooldown_secs(),
             include_enabled: false,
             include: Vec::new(),
+            countries: Vec::new(),
         }
     }
 }

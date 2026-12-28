@@ -24,7 +24,8 @@ fn parse_query_map(q: Option<&str>) -> HashMap<String, String> {
 
 fn build_transport(qm: &HashMap<String, String>) -> Value {
     let typ = qm
-        .get("type").map_or_else(|| "tcp".to_string(), |s| s.to_ascii_lowercase());
+        .get("type")
+        .map_or_else(|| "tcp".to_string(), |s| s.to_ascii_lowercase());
     match typ.as_str() {
         "ws" | "websocket" => {
             let path = qm.get("path").cloned().unwrap_or_else(|| "/".to_string());
@@ -60,10 +61,7 @@ fn build_transport(qm: &HashMap<String, String>) -> Value {
 /// reality 客户端缺失 fp 时使用的 uTLS 指纹（sing-box 强制要求 utls，缺则启动失败）
 const REALITY_DEFAULT_FP: &str = "chrome";
 
-fn build_tls(
-    qm: &HashMap<String, String>,
-    default_sni: &str,
-) -> Value {
+fn build_tls(qm: &HashMap<String, String>, default_sni: &str) -> Value {
     let sec = qm
         .get("security")
         .map(|s| s.to_ascii_lowercase())
@@ -112,7 +110,11 @@ fn build_tls(
         // 否则 sing-box 启动即 FATAL。xray/v2ray-core 自带默认指纹，故同一节点 v2rayN 能连
         tls.insert(
             "utls".to_string(),
-            if fp.is_empty() { utls(REALITY_DEFAULT_FP) } else { utls(fp) },
+            if fp.is_empty() {
+                utls(REALITY_DEFAULT_FP)
+            } else {
+                utls(fp)
+            },
         );
     } else if !fp.is_empty() {
         tls.insert("utls".to_string(), utls(fp));
@@ -120,7 +122,10 @@ fn build_tls(
     Value::Object(tls)
 }
 
-#[allow(clippy::too_many_lines, reason = "每种协议有独立的 outbound 构建逻辑，拆分增加跳转成本")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "每种协议有独立的 outbound 构建逻辑，拆分增加跳转成本"
+)]
 pub fn node_to_singbox_outbound(node: &Node) -> Result<Value> {
     // 按需从 cred 反解析，不依赖存储的 raw_*（精简存储）
     let info = fmt::parse_cred(&node.cred)
@@ -131,7 +136,10 @@ pub fn node_to_singbox_outbound(node: &Node) -> Result<Value> {
             let flow = qm.get("flow").cloned().unwrap_or_default();
             let tls = build_tls(&qm, "");
             let transport = build_transport(&qm);
-            #[allow(clippy::option_if_let_else, reason = "None 分支含多步链式调用，map_or_else 可读性更差")]
+            #[allow(
+                clippy::option_if_let_else,
+                reason = "None 分支含多步链式调用，map_or_else 可读性更差"
+            )]
             let uuid2 = match info.userinfo.as_deref().filter(|s| !s.is_empty()) {
                 Some(u) => u.to_string(),
                 None => node
@@ -467,7 +475,9 @@ pub fn split_include(entries: &[String]) -> Result<(Vec<String>, Vec<String>)> {
         }
         if item.contains('/') {
             if !is_valid_cidr(item) {
-                return Err(anyhow!("include 条目非法 CIDR: \"{item}\"（示例 172.64.128.0/20）"));
+                return Err(anyhow!(
+                    "include 条目非法 CIDR: \"{item}\"（示例 172.64.128.0/20）"
+                ));
             }
             if !ip_cidr.iter().any(|x| x == item) {
                 ip_cidr.push(item.to_string());
@@ -503,11 +513,20 @@ mod tests {
         assert_eq!(route["inbound"], "in-18282");
         assert_eq!(route["outbound"], "proxy-0");
         // `*.github.com` 与 `github.com` 归一化去重，只剩一条后缀
-        let suffixes: Vec<&str> =
-            route["domain_suffix"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        let suffixes: Vec<&str> = route["domain_suffix"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
         assert_eq!(suffixes, vec!["github.com"]);
         assert_eq!(
-            route["ip_cidr"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect::<Vec<_>>(),
+            route["ip_cidr"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect::<Vec<_>>(),
             vec!["172.64.128.0/20"]
         );
         assert_eq!(cfg["route"]["final"], "direct");
@@ -562,21 +581,11 @@ mod tests {
     fn test_probe_ports_map_by_node_index() {
         let a = parse_uri("vless://uuid@1.1.1.1:443?security=tls#a", "1").unwrap();
         let b = parse_uri("vless://uuid@2.2.2.2:443?security=tls#b", "2").unwrap();
-        let cfg = generate_singbox_config(
-            &[(&a, 10808), (&b, 10809)],
-            "0.0.0.0",
-            &[],
-            &[20808, 20809],
-        )
-        .unwrap();
+        let cfg =
+            generate_singbox_config(&[(&a, 10808), (&b, 10809)], "0.0.0.0", &[], &[20808, 20809])
+                .unwrap();
         let rules = cfg["route"]["rules"].as_array().unwrap();
-        let r = |tag: &str| {
-            rules
-                .iter()
-                .find(|r| r["inbound"] == tag)
-                .unwrap()["outbound"]
-                .clone()
-        };
+        let r = |tag: &str| rules.iter().find(|r| r["inbound"] == tag).unwrap()["outbound"].clone();
         assert_eq!(r("probe-in-20808"), "proxy-0");
         assert_eq!(r("probe-in-20809"), "proxy-1");
     }
@@ -627,7 +636,10 @@ mod tests {
         let ob = node_to_singbox_outbound(&n).unwrap();
         assert_eq!(ob.get("type").and_then(|v| v.as_str()), Some("vless"));
         let tls = ob.get("tls").unwrap();
-        assert_eq!(tls.get("enabled").and_then(serde_json::Value::as_bool), Some(true));
+        assert_eq!(
+            tls.get("enabled").and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
         let tr = ob.get("transport").unwrap();
         assert_eq!(tr.get("type").and_then(|v| v.as_str()), Some("ws"));
         assert_eq!(tr.get("path").and_then(|v| v.as_str()), Some("/ws"));

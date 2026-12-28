@@ -108,13 +108,25 @@ async fn supervise(ctx: Arc<Ctx>, port: u16, cfg: WatchConfig, mut ready: Option
             .iter()
             .find(|r| r.port == port)
             .cloned();
-        if let Some(row) = running {
+        if let Some(row) = &running {
             let health = if run::is_pid_alive(row.pid) {
                 ctx.health_of(port, &cfg.verify_url, settings.watch_timeout_secs.max(5))
                     .await
             } else {
                 Health::InstanceDown
             };
+            if !ctx
+                .state
+                .read()
+                .await
+                .running
+                .iter()
+                .any(|r| r.port == port && r.pid == row.pid && r.node_id == row.node_id)
+            {
+                misses = 0;
+                failures = 0;
+                continue;
+            }
             match health {
                 Health::Ok | Health::TargetRefused => {
                     if let Some(tx) = ready.take() {
@@ -137,9 +149,14 @@ async fn supervise(ctx: Arc<Ctx>, port: u16, cfg: WatchConfig, mut ready: Option
                         continue;
                     }
                 }
-                Health::Dead(cause) => {
+                Health::Dead(_) | Health::Degraded => {
                     misses += 1;
-                    say!("看护：{}，连续失败 {misses} 次", cause.describe());
+                    let reason = if let Health::Dead(cause) = health {
+                        cause.describe()
+                    } else {
+                        "出口可用，目标质量不足"
+                    };
+                    say!("看护：{reason}，连续失败 {misses} 次");
                     push_watch_status(&ctx, port, false, misses).await;
                     if misses < settings.watch_fail_threshold.max(1)
                         || last_switch
@@ -147,18 +164,28 @@ async fn supervise(ctx: Arc<Ctx>, port: u16, cfg: WatchConfig, mut ready: Option
                     {
                         continue;
                     }
-                    let _ = ctx.mark_dead(&row.node_id).await;
+                    if matches!(health, Health::Dead(_)) {
+                        let _ = ctx.mark_dead(&row.node_id).await;
+                    }
                 }
             }
         } else if !settings.auto_recover {
             return;
         }
-        match recovery::recover(&ctx, port, &cfg, failures as usize).await {
+        match recovery::recover(&ctx, port, &cfg, failures as usize, running.as_ref()).await {
             Ok(true) => {
                 failures = 0;
                 misses = 0;
                 last_switch = Some(std::time::Instant::now());
-                push_watch_status(&ctx, port, true, 0).await;
+                let st = ctx.state.read().await;
+                let ok = st
+                    .running
+                    .iter()
+                    .find(|r| r.port == port)
+                    .and_then(|r| st.nodes.iter().find(|n| n.id == r.node_id))
+                    .is_some_and(crate::model::Node::is_homepage_ok);
+                drop(st);
+                push_watch_status(&ctx, port, ok, usize::from(!ok)).await;
                 if let Some(tx) = ready.take() {
                     let _ = tx.send(());
                 }

@@ -1,8 +1,8 @@
 use anyhow::Result;
 use rusqlite::{Connection, params};
 
-use crate::model::AppState;
 use super::{delete_missing, dt_to_str, in_txn, str_to_dt};
+use crate::model::AppState;
 
 /// 全量同步（sub update/prune 等批量路径，原子事务）
 pub fn save_state_to_conn(conn: &Connection, st: &AppState) -> Result<()> {
@@ -90,7 +90,12 @@ pub fn save_state_to_conn(conn: &Connection, st: &AppState) -> Result<()> {
                 ])?;
             }
         }
-        delete_missing(conn, "meta", "key", &st.meta.keys().cloned().collect::<Vec<_>>())?;
+        delete_missing(
+            conn,
+            "meta",
+            "key",
+            &st.meta.keys().cloned().collect::<Vec<_>>(),
+        )?;
         {
             let mut upsert = conn.prepare(
                 "INSERT INTO meta (key, value) VALUES (?1, ?2)

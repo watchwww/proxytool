@@ -1,8 +1,8 @@
-use std::time::Duration;
 use crate::model::Node;
 use serde::Deserialize;
 use serde_json::from_str;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Debug, Deserialize)]
 struct IpApi {

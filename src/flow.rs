@@ -1,14 +1,18 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 
 use crate::ctx::Ctx;
 use crate::model::Node;
-use crate::select::{merge_subscription_nodes, node_matches, sort_nodes_by_delay};
-use crate::{config, ipinfo, store, sub, tester};
 use crate::say;
+use crate::select::{merge_subscription_nodes_with_active, node_matches, sort_nodes_by_delay};
+use crate::{config, ipinfo, store, sub, tester};
 
-pub async fn sub_update(ctx: &Ctx, subs_path: &std::path::Path, name: Option<String>) -> Result<()> {
+pub async fn sub_update(
+    ctx: &Ctx,
+    subs_path: &std::path::Path,
+    name: Option<String>,
+) -> Result<()> {
     let mut refresh = ctx.refresh.lock().await;
     *refresh = Some(std::time::Instant::now());
     merge_subscriptions(ctx, subs_path, name).await
@@ -39,7 +43,9 @@ pub async fn merge_subscriptions(
                 let (nodes, stats) = sub::parse_subscription_content(&raw, sub_name);
                 say!(
                     "  解析 raw={} uri去重后={} ip:port去重后={}",
-                    stats.raw, stats.uri_unique, stats.endpoint_unique
+                    stats.raw,
+                    stats.uri_unique,
+                    stats.endpoint_unique
                 );
                 nodes
             }
@@ -72,14 +78,13 @@ pub async fn merge_subscriptions(
             .filter(|n| st.running.iter().any(|r| r.node_id == n.id))
             .cloned()
             .collect();
-        let (mut merged, rm) =
-            merge_subscription_nodes(std::mem::take(&mut st.nodes), all_nodes, &ok_names);
+        let (merged, rm) = merge_subscription_nodes_with_active(
+            std::mem::take(&mut st.nodes),
+            all_nodes,
+            &ok_names,
+            active,
+        );
         removed = rm;
-        for node in active {
-            if !merged.iter().any(|n| n.id == node.id) {
-                merged.push(node);
-            }
-        }
         st.nodes = merged;
         let now = Utc::now();
         for sub_name in &ok_names {
@@ -113,7 +118,10 @@ pub async fn merge_subscriptions(
     Ok(())
 }
 
-#[allow(clippy::significant_drop_tightening, reason = "RwLock 读锁在块作用域内仍需持有到 subset 构建完成")]
+#[allow(
+    clippy::significant_drop_tightening,
+    reason = "RwLock 读锁在块作用域内仍需持有到 subset 构建完成"
+)]
 pub async fn test(
     ctx: &Ctx,
     mode: &str,
@@ -189,7 +197,8 @@ pub async fn test(
         _ => return Err(anyhow!("mode 仅支持 tcping/realping/hybrid")),
     }
     ctx.upsert_nodes(&subset).await?;
-    ctx.replace_all(|st| sort_nodes_by_delay(&mut st.nodes)).await?;
+    ctx.replace_all(|st| sort_nodes_by_delay(&mut st.nodes))
+        .await?;
     let st = ctx.snapshot().await;
     let alive = st.nodes.iter().filter(|n| n.alive).count();
     say!("测速完成 存活 {alive}/{} 已按 delay 排序", st.nodes.len());
@@ -305,7 +314,13 @@ mod prune_tests {
     use crate::model::{Node, NodeType};
 
     fn node(delay_ms: i32, tested: bool) -> Node {
-        let mut n = Node::new("s", NodeType::Vless, "1.1.1.1", 443, "vless://u@1.1.1.1:443");
+        let mut n = Node::new(
+            "s",
+            NodeType::Vless,
+            "1.1.1.1",
+            443,
+            "vless://u@1.1.1.1:443",
+        );
         n.delay_ms = delay_ms;
         n.last_test_at = tested.then(chrono::Utc::now);
         n
@@ -322,7 +337,10 @@ mod prune_tests {
     #[test]
     fn test_keep_dead_nodes_unless_drop_dead() {
         let dead = node(-1, true);
-        assert!(keep_in_prune(&dead, 0, false, false), "缺省保留测过失败的节点");
+        assert!(
+            keep_in_prune(&dead, 0, false, false),
+            "缺省保留测过失败的节点"
+        );
         assert!(!keep_in_prune(&dead, 0, true, false), "--drop-dead 才删");
     }
 

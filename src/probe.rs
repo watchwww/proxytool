@@ -1,13 +1,13 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use std::collections::HashMap;
 
 use crate::ctx::Ctx;
 use crate::model::Node;
 use crate::proxy::{launch_fresh, replace_live, stop_running_processes};
-use crate::select::{node_matches, node_score, should_replace};
 use crate::rpc::AutoParams;
-use crate::tester;
 use crate::say;
+use crate::select::{node_matches, node_score, should_replace};
+use crate::tester;
 
 /// 已测节点的快照：取 subset 前 end 个，按当前内存态刷新，并剔除探测期间被删的节点
 ///
@@ -15,8 +15,7 @@ use crate::say;
 /// 实测（N=5763、60 批）按当前库形态从约 20ms 降到 8ms，最坏（全部存活、顺序无关）
 /// 从约 110ms 降到 8ms。探测整体由网络耗时主导，此处只是顺手消除无谓扫描
 fn probed_snapshot(nodes: &[Node], subset: &[Node], end: usize) -> Vec<Node> {
-    let by_id: HashMap<&str, &Node> =
-        nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let by_id: HashMap<&str, &Node> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     subset[..end]
         .iter()
         .filter_map(|n| by_id.get(n.id.as_str()).map(|x| (*x).clone()))
@@ -40,7 +39,10 @@ struct ProbeOpts<'a> {
     clippy::too_many_lines,
     reason = "探测引擎包含批次循环+流式上线逻辑，拆分增加状态传递成本"
 )]
-#[allow(clippy::significant_drop_tightening, reason = "RwLock 读锁在块作用域内仍需持有到 subset 构建完成")]
+#[allow(
+    clippy::significant_drop_tightening,
+    reason = "RwLock 读锁在块作用域内仍需持有到 subset 构建完成"
+)]
 async fn probe_engine(ctx: &Ctx, o: ProbeOpts<'_>) -> Result<Option<String>> {
     let ProbeOpts {
         batch_size,
@@ -73,7 +75,11 @@ async fn probe_engine(ctx: &Ctx, o: ProbeOpts<'_>) -> Result<Option<String>> {
         // 存活优先、保活型降权（打不开首页，别反复占用探测名额）、延迟升序
         subset.sort_by_key(|n| {
             let alive_rank = i32::from(!n.alive);
-            (alive_rank, n.is_fallback_only(), crate::select::delay_rank(n))
+            (
+                alive_rank,
+                n.is_fallback_only(),
+                crate::select::delay_rank(n),
+            )
         });
         let count = subset.len();
         (subset, count)
@@ -125,16 +131,19 @@ async fn probe_engine(ctx: &Ctx, o: ProbeOpts<'_>) -> Result<Option<String>> {
             let _ = ctx.remove_running(&[port]).await;
             serving_id = None;
         }
-        let probed = {
+        let mut probed = {
             let st = ctx.state.read().await;
             probed_snapshot(&st.nodes, &subset, *e)
         };
+        probed.retain(|n| crate::select::country_allowed(n, &settings.countries));
         // 选优只算一次，下面两处共用（此前对同一份 probed 各算了一遍）
         let best = tester::pick_best_homepage(&probed);
         if let Some(b) = best {
             let sc = node_score(b);
             let better = match &best_overall {
-                Some((_, bsc, bd)) => sc > *bsc || ((sc - *bsc).abs() < f64::EPSILON && b.delay_ms < *bd),
+                Some((_, bsc, bd)) => {
+                    sc > *bsc || ((sc - *bsc).abs() < f64::EPSILON && b.delay_ms < *bd)
+                }
                 None => true,
             };
             if better {
@@ -188,7 +197,8 @@ async fn probe_engine(ctx: &Ctx, o: ProbeOpts<'_>) -> Result<Option<String>> {
         .await?;
     let found_id = best_overall.map(|(id, _, _)| id);
     if serving_port.is_some() {
-        return serving_id.map_or_else(|| Err(anyhow!("probe 未找到可用节点")), |sid| Ok(Some(sid)));
+        return serving_id
+            .map_or_else(|| Err(anyhow!("probe 未找到可用节点")), |sid| Ok(Some(sid)));
     }
     if let Some(best_id) = &found_id {
         let st = ctx.snapshot().await;
@@ -217,7 +227,10 @@ async fn probe_engine(ctx: &Ctx, o: ProbeOpts<'_>) -> Result<Option<String>> {
 }
 
 /// 从 CLI/RPC 的 Option 字段与配置解析出探测参数（CLI 优先，缺省读配置）
-#[allow(clippy::ref_option, reason = "与 CLI struct 的 Option<String> 字段对齐，避免调用方额外 .as_ref()")]
+#[allow(
+    clippy::ref_option,
+    reason = "与 CLI struct 的 Option<String> 字段对齐，避免调用方额外 .as_ref()"
+)]
 fn resolve_probe(
     batch_size: Option<usize>,
     timeout: Option<u64>,
@@ -229,22 +242,23 @@ fn resolve_probe(
     (
         batch_size.unwrap_or(s.probe_batch_size),
         timeout.unwrap_or(s.probe_timeout),
-        probe_url
-            .clone()
-            .unwrap_or_else(|| s.probe_url.clone()),
+        probe_url.clone().unwrap_or_else(|| s.probe_url.clone()),
         max_batches.unwrap_or(s.probe_max_batches),
         concurrency.unwrap_or(s.probe_concurrency),
     )
 }
 
 /// 独立 probe 命令：全量测完取最快，不做上线动作
-pub async fn probe(
-    ctx: &crate::ctx::Ctx,
-    p: &crate::rpc::ProbeParams,
-) -> Result<()> {
+pub async fn probe(ctx: &crate::ctx::Ctx, p: &crate::rpc::ProbeParams) -> Result<()> {
     let s = ctx.settings().await;
-    let (batch_size, timeout, probe_url, max_batches, concurrency) =
-        resolve_probe(p.batch_size, p.timeout, &p.probe_url, p.max_batches, p.concurrency, &s);
+    let (batch_size, timeout, probe_url, max_batches, concurrency) = resolve_probe(
+        p.batch_size,
+        p.timeout,
+        &p.probe_url,
+        p.max_batches,
+        p.concurrency,
+        &s,
+    );
     probe_engine(
         ctx,
         ProbeOpts {
@@ -290,9 +304,13 @@ pub async fn streaming_probe_and_serve(ctx: &crate::ctx::Ctx, p: &AutoParams) ->
 }
 
 /// probe 全落空时的兜底候选：存活（可退化为全量）按延迟排序
-#[allow(clippy::ref_option, reason = "与 CLI struct 的 Option<String> 字段对齐")]
+#[allow(
+    clippy::ref_option,
+    reason = "与 CLI struct 的 Option<String> 字段对齐"
+)]
 pub async fn fallback_candidates(ctx: &crate::ctx::Ctx, filter: &Option<String>) -> Vec<Node> {
     let st = ctx.snapshot().await;
+    let countries = st.settings.countries.clone();
     let mut v: Vec<Node> = st.nodes.iter().filter(|n| n.alive).cloned().collect();
     if let Some(f) = filter
         && let Ok(re) = regex::Regex::new(f)
@@ -307,6 +325,7 @@ pub async fn fallback_candidates(ctx: &crate::ctx::Ctx, filter: &Option<String>)
             v.retain(|n| node_matches(n, &re));
         }
     }
+    v.retain(|n| crate::select::country_allowed(n, &countries));
     crate::select::sort_nodes_by_delay(&mut v);
     v
 }
@@ -335,7 +354,10 @@ mod probed_snapshot_tests {
         let subset = vec![node("a", 900), node("b", 800)];
         let nodes = vec![node("a", 100), node("b", 200)];
         let got = probed_snapshot(&nodes, &subset, 2);
-        assert_eq!(got.iter().map(|n| n.delay_ms).collect::<Vec<_>>(), vec![100, 200]);
+        assert_eq!(
+            got.iter().map(|n| n.delay_ms).collect::<Vec<_>>(),
+            vec![100, 200]
+        );
     }
 
     /// 探测期间被删（或被 prune 掉）的节点必须剔除，否则会拿已不存在的节点去选优
@@ -364,4 +386,3 @@ mod probed_snapshot_tests {
         assert!(probed_snapshot(&[], &subset, 1).is_empty());
     }
 }
-

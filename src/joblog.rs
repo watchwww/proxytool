@@ -1,5 +1,5 @@
-use std::sync::PoisonError;
 use std::sync::Arc;
+use std::sync::PoisonError;
 use tokio::task_local;
 
 task_local! {
@@ -37,11 +37,17 @@ fn open_log_file(path: &std::path::PathBuf) -> Option<Arc<std::sync::Mutex<std::
 }
 
 /// 统一输出入口：job 内写 job 日志，否则写 stdout
-#[allow(clippy::significant_drop_tightening, reason = "MutexGuard 需持有到 writeln 完成")]
+#[allow(
+    clippy::significant_drop_tightening,
+    reason = "MutexGuard 需持有到 writeln 完成"
+)]
 pub fn say(args: std::fmt::Arguments<'_>) {
     let written = JOB_LOG
         .try_with(|slot| {
-            #[allow(clippy::option_if_let_else, reason = "slot 是 task_local 的 Option，if-let 可读性更好")]
+            #[allow(
+                clippy::option_if_let_else,
+                reason = "slot 是 task_local 的 Option，if-let 可读性更好"
+            )]
             if let Some(f) = slot {
                 use std::io::Write;
                 let mut g = f.lock().unwrap_or_else(PoisonError::into_inner);

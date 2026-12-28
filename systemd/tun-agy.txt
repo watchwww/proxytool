@@ -1,0 +1,8 @@
+# 默认直连，仅列出 agy 登录和启动观测到的域名后缀。
+default direct
+proxy oauth2.googleapis.com
+proxy daily-cloudcode-pa.googleapis.com
+proxy www.googleapis.com
+proxy businessaicode.googleapis.com
+proxy play.googleapis.com
+proxy antigravity-cli-auto-updater-974169037036.us-central1.run.app

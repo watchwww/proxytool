@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -8,14 +8,14 @@ use crate::model::{AppState, Node, WatchConfig};
 use crate::probe::{fallback_candidates, streaming_probe_and_serve};
 use crate::proxy::{launch_pairs, restart_running, run_single_with_failover};
 use crate::rpc::{AutoParams, RunParams};
+use crate::say;
 use crate::select::{
     expand_pid_group, expand_stop_indices, node_matches, parse_ports, pick_next_node,
     rotate_node_ids, running_node_id, running_ports, select_switch_port, stop_target_ports,
     validate_strategy, validate_switch_selector,
 };
-use crate::watch::{start_watch, stop_watch, SWITCH_MAX_TRIES};
+use crate::watch::{SWITCH_MAX_TRIES, start_watch, stop_watch};
 use crate::{config_gen, run, store, tester};
-use crate::say;
 
 /// 锁住端口及其同进程组（空组回退自身）；guard 存活期间独占，函数结束自动释放
 fn lock_group<'a>(
@@ -30,13 +30,21 @@ fn lock_group<'a>(
 }
 
 /// 一键全流程：更新订阅 -> 测速 -> 去除失效 -> 流式探测上线 -> 常驻看护
-#[allow(clippy::too_many_lines, reason = "auto 链路包含 7 步流程，拆分增加跳转成本")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "auto 链路包含 7 步流程，拆分增加跳转成本"
+)]
 pub async fn auto(ctx: &Arc<Ctx>, p: AutoParams) -> Result<()> {
     if p.port == 0 {
         return Err(anyhow!("端口必须在 1..=65535"));
     }
     // 同端口串行化，交给 run 或看护前释放。
-    let _port_guard = lock_group(ctx, &ctx.snapshot().await, p.port, &format!("auto#{}", p.port))?;
+    let _port_guard = lock_group(
+        ctx,
+        &ctx.snapshot().await,
+        p.port,
+        &format!("auto#{}", p.port),
+    )?;
     // 探测参数以运行期唯一真源（内存 Settings）为缺省，CLI 指定则覆盖
     let settings = ctx.settings().await;
     let probe_url = p
@@ -46,7 +54,8 @@ pub async fn auto(ctx: &Arc<Ctx>, p: AutoParams) -> Result<()> {
     let probe_timeout = p.probe_timeout.unwrap_or(settings.probe_timeout);
     let subs_path = p
         .subs
-        .clone().map_or_else(store::default_subs_path, PathBuf::from);
+        .clone()
+        .map_or_else(store::default_subs_path, PathBuf::from);
     let cfg = WatchConfig {
         filter: p.filter.clone(),
         verify_url: probe_url.clone(),
@@ -65,14 +74,43 @@ pub async fn auto(ctx: &Arc<Ctx>, p: AutoParams) -> Result<()> {
         .iter()
         .find(|r| r.port == p.port)
     {
-        let healthy = run::is_pid_alive(row.pid)
-            && matches!(
-                ctx.health_of(p.port, &probe_url, probe_timeout).await,
-                tester::Health::Ok | tester::Health::TargetRefused
-            );
-        if healthy {
-            say!("端口 {} 已就绪", p.port);
-            return start_watch(ctx, p.port, cfg).await;
+        let country_ok = ctx
+            .snapshot()
+            .await
+            .nodes
+            .iter()
+            .find(|n| n.id == row.node_id)
+            .is_none_or(|n| crate::select::country_allowed(n, &settings.countries));
+        if !country_ok {
+            return Err(anyhow!(
+                "端口 {} 现役节点不符合国家过滤（{}），请先 stop --port {} 再启动",
+                p.port,
+                settings.countries.join(","),
+                p.port
+            ));
+        }
+        if run::is_pid_alive(row.pid) {
+            let health = ctx
+                .health_of(p.port, &probe_url, probe_timeout.max(1))
+                .await;
+            if !p.skip_probe && !matches!(health, tester::Health::Uncertain(_)) {
+                let score = if health == tester::Health::Ok {
+                    ctx.state
+                        .read()
+                        .await
+                        .nodes
+                        .iter()
+                        .find(|n| n.id == row.node_id)
+                        .map_or(0., crate::select::node_score)
+                } else {
+                    0.
+                };
+                crate::recovery::optimize(ctx, &cfg, &p, score).await?;
+                return start_watch(ctx, p.port, cfg).await;
+            }
+            if matches!(health, tester::Health::Ok | tester::Health::TargetRefused) {
+                return start_watch(ctx, p.port, cfg).await;
+            }
         }
         if settings.auto_recover {
             say!("端口 {} 尚未通过验证，交由看护恢复", p.port);
@@ -164,7 +202,10 @@ pub async fn run(ctx: &Arc<Ctx>, p: RunParams) -> Result<()> {
 
 /// 启动代理（单或多端口），保留 auto 指定的订阅范围。
 #[allow(clippy::too_many_lines, reason = "run 包含端口检查+启动+看护等步骤")]
-#[allow(clippy::cast_possible_truncation, reason = "端口范围已由上文校验 <= u16::MAX")]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "端口范围已由上文校验 <= u16::MAX"
+)]
 async fn run_with_config(ctx: &Arc<Ctx>, cfg: Option<WatchConfig>, p: RunParams) -> Result<()> {
     validate_strategy(&p.strategy)?;
     let st = ctx.snapshot().await;
@@ -204,7 +245,13 @@ async fn run_with_config(ctx: &Arc<Ctx>, cfg: Option<WatchConfig>, p: RunParams)
         if let Some(r) = st.running.iter().find(|r| &r.port == pv)
             && run::is_pid_alive(r.pid)
         {
+            let country_ok = st
+                .nodes
+                .iter()
+                .find(|n| n.id == r.node_id)
+                .is_none_or(|n| crate::select::country_allowed(n, &settings.countries));
             if ports_vec.len() == 1
+                && country_ok
                 && filter.as_ref().is_none_or(|re| {
                     st.nodes
                         .iter()
@@ -213,7 +260,7 @@ async fn run_with_config(ctx: &Arc<Ctx>, cfg: Option<WatchConfig>, p: RunParams)
                 && matches!(
                     ctx.health_of(*pv, &verify_url, settings.probe_timeout)
                         .await,
-                    tester::Health::Ok | tester::Health::TargetRefused
+                    tester::Health::Ok | tester::Health::TargetRefused | tester::Health::Degraded
                 )
             {
                 say!("端口 {pv} 已就绪，复用现有代理");
@@ -274,8 +321,15 @@ async fn run_with_config(ctx: &Arc<Ctx>, cfg: Option<WatchConfig>, p: RunParams)
             distinct.extend(rest);
             alive = distinct;
         }
+        alive.retain(|n| crate::select::country_allowed(n, &settings.countries));
         alive
     };
+    if ordered.is_empty() && !settings.countries.is_empty() {
+        say!(
+            "无已知匹配国家过滤（{}）的节点，交由看护探测发现",
+            settings.countries.join(",")
+        );
+    }
     if p.strategy == "random" {
         use rand::seq::SliceRandom;
         ordered.shuffle(&mut rand::rng());
@@ -408,8 +462,11 @@ async fn stop_inner(ctx: &Ctx, port: Option<u16>, all: bool) -> Result<()> {
     Ok(())
 }
 
-/// 切换节点（默认热切换，自动重启 sing-box 立即生效；假活节点当场删除）
-#[allow(clippy::too_many_lines, reason = "switch 包含端口查找+进程启停+看护恢复等步骤")]
+/// 切换节点，单端口验证失败时回退旧节点。
+#[allow(
+    clippy::too_many_lines,
+    reason = "switch 包含端口查找+进程启停+看护恢复等步骤"
+)]
 pub async fn switch_cmd(
     ctx: &Ctx,
     which: String,
@@ -422,11 +479,13 @@ pub async fn switch_cmd(
     if st.running.is_empty() {
         return Err(anyhow!("无运行中代理，请先 run"));
     }
+    let settings = ctx.settings().await;
     // 候选池：probe 验证过（有出口 IP）的节点优先，其余在后，各组内按延迟排序
     let mut alive: Vec<Node> = st.nodes.iter().filter(|n| n.alive).cloned().collect();
     if alive.is_empty() {
         alive = st.nodes.clone();
     }
+    alive.retain(|n| crate::select::country_allowed(n, &settings.countries));
     if alive.is_empty() {
         return Err(anyhow!("无可用节点"));
     }
@@ -476,68 +535,41 @@ pub async fn switch_cmd(
         ctx.set_running_node(p, &next.id).await?;
         say!(
             "端口 {p} 已切换 -> [{}] {}:{}（--no-restart：需重启生效）",
-            next.sub, next.addr, next.port
+            next.sub,
+            next.addr,
+            next.port
         );
         return Ok(());
     }
 
-    // 单端口自动验证循环：切换后实测 probe_url，不通自动顺延；假活节点标死不删
-    // （单次探测失败可能是限流/抖动，删掉就再也没机会复活，只有 prune --drop-dead 才删）
-    let settings = ctx.settings().await;
-    let probe_url = settings.probe_url.clone();
-    let ip_url = settings.ip_api_url.clone();
-    let timeout = settings.probe_timeout;
-    let probe_proxy = tester::socks_proxy_url(config_gen::probe_port(p));
-    let mut marked = 0usize;
-    let mut attempt = 0usize;
-    let started = std::time::Instant::now();
-    loop {
-        if attempt >= SWITCH_MAX_TRIES {
-            return Err(anyhow!(
-                "连续 {attempt} 个节点均无法访问 {probe_url}（已标死假活节点 {marked} 个）；可更新订阅或 probe 后重试"
-            ));
+    // 每次尝试都保留回滚锚点，避免候选耗尽后停在失效节点上。
+    let current = running_node_id(&st, p);
+    for attempt in 1..=SWITCH_MAX_TRIES {
+        if alive.is_empty() {
+            break;
         }
-        attempt += 1;
-        let cur = running_node_id(&ctx.snapshot().await, p);
-        let next = pick_next_node(&which, &alive, &cur);
-        ctx.set_running_node(p, &next.id).await?;
-        say!(
-            "[{attempt}/{SWITCH_MAX_TRIES}] 切换 {p} -> [{}] {}:{}",
-            next.sub, next.addr, next.port
-        );
-        if let Err(e) = restart_running(ctx, &[p]).await {
-            say!("  启动失败: {e}（已标死该节点）");
-            ctx.mark_dead(&next.id).await?;
-            alive.retain(|n| n.id != next.id);
-            marked += 1;
+        let next = pick_next_node(&which, &alive, &current);
+        alive.retain(|n| n.id != next.id);
+        if next.id == current {
             continue;
         }
-        // 与看护/启动验证共用同一判据：出口可用（含目标拒绝该出口）即算通过
-        match ctx.health_of(p, &probe_url, timeout).await {
-            tester::Health::Ok | tester::Health::TargetRefused => {
-                let (ip, cc) = crate::ipinfo::fetch_ip_via_proxy(
-                    &probe_proxy,
-                    &ip_url,
-                    tester::IPINFO_TIMEOUT_SECS,
-                )
-                .await
-                .unwrap_or_else(|| ("-".into(), String::new()));
-                say!(
-                    "验证通过: 出口={ip} {cc}（总耗时 {}s）",
-                    started.elapsed().as_secs()
-                );
-                return Ok(());
-            }
-            tester::Health::Dead(cause) => {
-                say!("  {}（节点假活），已标死", cause.describe());
-                ctx.mark_dead(&next.id).await?;
-                alive.retain(|n| n.id != next.id);
-                marked += 1;
-            }
-            // 实例没起来或判据失效：据此标死会误杀，换下一个继续试
-            tester::Health::InstanceDown | tester::Health::Uncertain(_) => {
-                say!("  实例未就绪或判据失效，不标死，下一个");
-            }
+        say!(
+            "[{attempt}/{SWITCH_MAX_TRIES}] 切换 {p} -> [{}] {}:{}",
+            next.sub,
+            next.addr,
+            next.port
+        );
+        if crate::proxy::replace_live(
+            ctx,
+            p,
+            &next.id,
+            &settings.probe_url,
+            settings.probe_timeout,
+        )
+        .await?
+        {
+            return Ok(());
         }
     }
+    Err(anyhow!("未找到通过质量验证的替换节点"))
 }

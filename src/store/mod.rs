@@ -1,28 +1,134 @@
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use rusqlite::{Connection, params_from_iter};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::model::{AppState, SubConfig, expand_date_url, resolve_sub_names};
 
+mod ops;
 mod schema;
 mod state;
-mod ops;
 
-pub use schema::init_schema;
-pub use state::{load_state_from_conn, save_state_to_conn};
 pub use ops::{
     mark_dead_conn, remove_runnings_conn, set_meta_conn, set_running_node_conn, set_runnings_conn,
     upsert_nodes_conn,
 };
+pub use schema::init_schema;
+pub use state::{load_state_from_conn, save_state_to_conn};
 
 const DIR_NAME: &str = "proxytool";
 
+/// 数据目录：显式 `PROXYTOOL_DATA_DIR` 优先，否则沿用 XDG 默认路径
 pub fn data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("PROXYTOOL_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
     dirs::data_local_dir().map_or_else(|| PathBuf::from("."), |d| d.join(DIR_NAME))
 }
 
+/// 配置目录：显式 `PROXYTOOL_CONFIG_DIR` 优先，否则沿用 XDG 默认路径
 pub fn config_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("PROXYTOOL_CONFIG_DIR") {
+        return PathBuf::from(dir);
+    }
     dirs::config_dir().map_or_else(|| PathBuf::from("."), |d| d.join(DIR_NAME))
+}
+
+/// 托管标记文件（root 属主，内容为运行 server 的服务用户名）
+pub const MANAGED_MARKER: &str = "/etc/proxytool/managed";
+
+/// 是否处于 systemd 系统服务托管模式（确定性来源：环境变量或 root 安装标记文件）
+/// 显式 `PROXYTOOL_MANAGED=0` 强制普通模式，供隔离测试使用
+pub fn managed_mode() -> bool {
+    managed_from(
+        std::env::var_os("PROXYTOOL_MANAGED").as_deref(),
+        Path::new(MANAGED_MARKER).exists(),
+    )
+}
+
+fn managed_from(env: Option<&std::ffi::OsStr>, marker_exists: bool) -> bool {
+    match env {
+        Some(v) if v == "1" => true,
+        Some(v) if v == "0" => false,
+        _ => marker_exists,
+    }
+}
+
+/// 读取托管标记里的服务用户名（标记不存在/为空返回 None）
+pub fn managed_service_user() -> Option<String> {
+    let text = std::fs::read_to_string(MANAGED_MARKER).ok()?;
+    let user = text.trim();
+    (!user.is_empty()).then(|| user.to_string())
+}
+
+/// /etc/passwd 查用户 uid（仅需本地系统账号）
+pub fn user_uid(name: &str) -> Option<u32> {
+    let text = std::fs::read_to_string("/etc/passwd").ok()?;
+    text.lines().find_map(|line| {
+        let mut it = line.split(':');
+        let user = it.next()?;
+        let _passwd = it.next()?;
+        let uid = it.next()?;
+        (user == name).then(|| uid.parse::<u32>().ok()).flatten()
+    })
+}
+
+/// 当前进程 effective uid（/proc/self/status 的 Uid 行：real effective saved fs）
+pub fn effective_uid() -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|l| l.starts_with("Uid:"))?;
+    line.split_whitespace().nth(2)?.parse::<u32>().ok()
+}
+
+/// `--subs` 参数解析：托管模式下只允许配置目录内的普通非符号链接文件，避免 RPC 客户端让 server 读取任意路径
+pub fn resolve_subs_arg(arg: Option<String>) -> Result<PathBuf> {
+    let Some(raw) = arg else {
+        return Ok(default_subs_path());
+    };
+    let path = PathBuf::from(&raw);
+    if managed_mode() {
+        if !path.is_absolute() {
+            return Err(anyhow!("托管模式下 --subs 必须是绝对路径"));
+        }
+        if path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        {
+            return Err(anyhow!("托管模式下 --subs 不能包含 . 或 .."));
+        }
+        let base = config_dir();
+        if !path.starts_with(&base) {
+            return Err(anyhow!(
+                "托管模式下 --subs 仅允许配置目录内路径：{}",
+                base.display()
+            ));
+        }
+        let base_canon = std::fs::canonicalize(&base)
+            .map_err(|e| anyhow!("无法解析配置目录 {}: {e}", base.display()))?;
+        if path.exists() {
+            // 解析符号链接后仍须位于配置目录内，后续直接打开规范化路径
+            let canon = std::fs::canonicalize(&path)
+                .map_err(|e| anyhow!("无法解析 --subs 路径 {}: {e}", path.display()))?;
+            if !canon.starts_with(&base_canon) {
+                return Err(anyhow!(
+                    "托管模式下 --subs 解析后越出配置目录：{}",
+                    canon.display()
+                ));
+            }
+            return Ok(canon);
+        }
+        if let Some(parent) = path.parent()
+            && parent.exists()
+        {
+            let parent_canon = std::fs::canonicalize(parent)?;
+            if !parent_canon.starts_with(&base_canon) {
+                return Err(anyhow!(
+                    "托管模式下 --subs 父目录越出配置目录：{}",
+                    parent_canon.display()
+                ));
+            }
+        }
+    }
+    Ok(path)
 }
 
 pub fn default_subs_path() -> PathBuf {
@@ -34,8 +140,14 @@ pub fn db_path() -> PathBuf {
     data_dir().join("state.db")
 }
 
-/// server 的 Unix socket 路径（RPC 通道）
+/// server 的 Unix socket 路径（RPC 通道）：显式 `PROXYTOOL_SOCKET` > 托管模式 `/run/proxytool/server.sock` > 数据目录
 pub fn socket_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("PROXYTOOL_SOCKET") {
+        return PathBuf::from(p);
+    }
+    if managed_mode() {
+        return PathBuf::from("/run/proxytool/server.sock");
+    }
     data_dir().join("server.sock")
 }
 
@@ -345,11 +457,9 @@ mod sqlite_tests {
         set_running_node_conn(&conn, 18282, "id2").unwrap();
         // load_state_from_conn 会过滤死 pid，这里直接查行验证小函数语义
         let node_id: String = conn
-            .query_row(
-                "SELECT node_id FROM running WHERE port=18282",
-                [],
-                |row| row.get(0),
-            )
+            .query_row("SELECT node_id FROM running WHERE port=18282", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert_eq!(node_id, "id2");
         remove_runnings_conn(&conn, &[18282]).unwrap();
@@ -417,6 +527,14 @@ mod sqlite_tests {
         assert!(back.exit_ip.is_none() && back.cc.is_none() && !back.probed);
         // 必须留下"已测"痕迹，否则 prune 会把失败节点误判成未测
         assert!(back.last_test_at.is_some());
+    }
+
+    #[test]
+    fn test_managed_mode_env_override() {
+        assert!(!managed_from(Some(std::ffi::OsStr::new("0")), true));
+        assert!(managed_from(Some(std::ffi::OsStr::new("1")), false));
+        assert!(managed_from(None, true));
+        assert!(!managed_from(None, false));
     }
 
     #[test]

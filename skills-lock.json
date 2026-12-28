@@ -1,0 +1,19 @@
+{
+  "version": 2,
+  "skills": {
+    "rust-best-practices": {
+      "source": "morganlinton/BeautifulRust",
+      "commit": "355776404b0a115df476401f86e3cbe2bc9cd15d",
+      "sourceType": "github",
+      "skillPath": "skills/rust-best-practices/SKILL.md",
+      "computedHash": "98f6198b1bc00ccd4d81bfee80c496b43d4dbea4b4ce0635aa539b4351d103bb"
+    },
+    "rust-review": {
+      "source": "morganlinton/BeautifulRust",
+      "commit": "355776404b0a115df476401f86e3cbe2bc9cd15d",
+      "sourceType": "github",
+      "skillPath": "skills/rust-review/SKILL.md",
+      "computedHash": "cfdcb4748dcfa700a8007cc52469cc8bf879dadbc020799fe05d13262dd62ec3"
+    }
+  }
+}

@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use std::collections::{HashMap, HashSet};
 
 use crate::model::{AppState, Node, RunningProxy};
@@ -10,6 +10,24 @@ pub fn node_matches(n: &Node, re: &regex::Regex) -> bool {
         || re.is_match(n.r#type.as_str())
         || re.is_match(&n.addr)
         || re.is_match(&n.cred)
+}
+
+/// 出口国家码是否命中白名单：空名单 = 不限；未测出国家（None）在开启过滤时不命中
+pub fn cc_allowed(cc: Option<&str>, countries: &[String]) -> bool {
+    if countries.is_empty() {
+        return true;
+    }
+    cc.is_some_and(|cc| countries.iter().any(|c| c.trim().eq_ignore_ascii_case(cc)))
+}
+
+/// 节点出口国家是否命中配置白名单
+pub fn country_allowed(n: &Node, countries: &[String]) -> bool {
+    cc_allowed(n.cc.as_deref(), countries)
+}
+
+/// 探测候选预筛：已知出口国家不符的跳过；未测出国家（`cc` 为空）的必须保留，要靠本次探测拿到 `cc`
+pub fn country_probe_candidate(n: &Node, countries: &[String]) -> bool {
+    n.cc.is_none() || country_allowed(n, countries)
 }
 
 /// 排序哨兵：无有效延迟（死节点、未测、`delay_ms`<=0）统一折算成这个值排最后
@@ -151,13 +169,32 @@ pub fn merge_subscription_nodes(
     }
 
     let mut merged: Vec<Node> = map.into_values().collect();
-    merged.sort_by(|a, b| {
-        (a.sub.is_empty(), &a.sub, &a.id).cmp(&(b.sub.is_empty(), &b.sub, &b.id))
-    });
+    merged
+        .sort_by(|a, b| (a.sub.is_empty(), &a.sub, &a.id).cmp(&(b.sub.is_empty(), &b.sub, &b.id)));
     let before = merged.len();
     let (merged, _) = sub::dedup_by_endpoint(merged);
     let removed = before.saturating_sub(merged.len());
     (merged, removed)
+}
+
+/// 合并订阅并保留现役节点：现役节点优先，同端点冲突时丢弃其他候选
+///
+/// 现役节点 id 被 `running.node_id` 引用，必须原样保留；同时重跑端点去重，
+/// 否则新订阅中同端点换凭证的节点会与现役节点一起落库，违反 idx_nodes_endpoint。
+pub fn merge_subscription_nodes_with_active(
+    existing: Vec<Node>,
+    incoming: Vec<Node>,
+    target_names: &HashSet<String>,
+    active: Vec<Node>,
+) -> (Vec<Node>, usize) {
+    let (merged, removed) = merge_subscription_nodes(existing, incoming, target_names);
+    let active_ids: HashSet<String> = active.iter().map(|n| n.id.clone()).collect();
+    let mut ordered = active;
+    ordered.extend(merged.into_iter().filter(|n| !active_ids.contains(&n.id)));
+    let before = ordered.len();
+    let (out, _) = sub::dedup_by_endpoint(ordered);
+    let extra = before.saturating_sub(out.len());
+    (out, removed + extra)
 }
 
 /// 选优单一真源：吞吐为主、延迟折算惩罚（延迟每 `SCORE_REF_MS` 让等效吞吐减半）
@@ -252,10 +289,9 @@ pub fn select_switch_port(ports: &[u16], port: Option<u16>) -> Result<u16> {
 /// status 行渲染（含看护健康标记：✓ 最近一次实测通过 / ✗ 连续失败）
 pub fn describe_running(st: &AppState, r: &RunningProxy) -> String {
     let alive = run::is_pid_alive(r.pid);
-    let node_info = st
-        .nodes
-        .iter()
-        .find(|x| x.id == r.node_id).map_or_else(|| format!("node={}", r.node_id), |n| {
+    let node_info = st.nodes.iter().find(|x| x.id == r.node_id).map_or_else(
+        || format!("node={}", r.node_id),
+        |n| {
             format!(
                 "[{}] {}:{} {}ms {:.1}KB/s ip={} cc={}",
                 n.sub,
@@ -266,7 +302,8 @@ pub fn describe_running(st: &AppState, r: &RunningProxy) -> String {
                 n.exit_ip.as_deref().unwrap_or("-"),
                 n.cc.as_deref().unwrap_or("-")
             )
-        });
+        },
+    );
     let watch = match st.meta.get(&crate::model::watch_key(r.port)) {
         Some(_) => {
             // 配置存在即有看护；健康状态读独立 key（缺失=首轮未测）
@@ -276,7 +313,10 @@ pub fn describe_running(st: &AppState, r: &RunningProxy) -> String {
             {
                 match (s.last_ok, s.last_check) {
                     (Some(true), Some(t)) => {
-                        tag = format!(" 看护=server ✓ {}s前", (chrono::Utc::now() - t).num_seconds().max(0));
+                        tag = format!(
+                            " 看护=server ✓ {}s前",
+                            (chrono::Utc::now() - t).num_seconds().max(0)
+                        );
                     }
                     (Some(true), None) => {
                         tag = " 看护=server ✓".to_string();
@@ -368,6 +408,30 @@ mod tests {
     }
 
     #[test]
+    fn test_country_filter() {
+        let mut jp = tn("jp");
+        jp.cc = Some("JP".into());
+        let mut us = tn("us");
+        us.cc = Some("US".into());
+        let unknown = tn("unknown");
+        let none = vec![];
+        assert!(country_allowed(&jp, &none));
+        assert!(country_allowed(&unknown, &none));
+        let jp_only = vec!["jp".to_string()];
+        assert!(country_allowed(&jp, &jp_only));
+        assert!(!country_allowed(&us, &jp_only));
+        assert!(!country_allowed(&unknown, &jp_only));
+        assert!(cc_allowed(Some("JP"), &jp_only));
+        assert!(!cc_allowed(Some("DE"), &jp_only));
+        assert!(!cc_allowed(None, &jp_only));
+        // 探测预筛：未知国家要留（否则永远拿不到 cc），已知不符才跳
+        assert!(country_probe_candidate(&unknown, &jp_only));
+        assert!(country_probe_candidate(&jp, &jp_only));
+        assert!(!country_probe_candidate(&us, &jp_only));
+        assert!(country_probe_candidate(&us, &none));
+    }
+
+    #[test]
     fn test_parse_ports_rejects_invalid_empty_and_duplicate_values() {
         assert!(parse_ports("10808,broken").is_err());
         assert!(parse_ports("").is_err());
@@ -441,6 +505,38 @@ mod tests {
         assert!(merged.iter().any(|node| node.addr == "3.3.3.3"));
         assert!(!merged.iter().any(|node| node.addr == "1.1.1.1"));
         assert!(merged.iter().any(|node| node.addr == "2.2.2.2"));
+    }
+
+    #[test]
+    fn test_subscription_update_keeps_active_node_and_endpoint_unique() {
+        let active = Node::new(
+            "sub-a",
+            crate::model::NodeType::Vless,
+            "1.1.1.1",
+            443,
+            "vless://old@1.1.1.1:443",
+        );
+        let incoming = Node::new(
+            "sub-a",
+            crate::model::NodeType::Vless,
+            "1.1.1.1",
+            443,
+            "vless://new@1.1.1.1:443",
+        );
+        let targets: HashSet<String> = std::iter::once("sub-a".to_string()).collect();
+        let (merged, _) = merge_subscription_nodes_with_active(
+            vec![active.clone()],
+            vec![incoming],
+            &targets,
+            vec![active.clone()],
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].id, active.id);
+        let endpoints: HashSet<String> = merged
+            .iter()
+            .map(|n| format!("{}-{}:{}", n.r#type.as_str(), n.addr.to_lowercase(), n.port))
+            .collect();
+        assert_eq!(endpoints.len(), merged.len());
     }
 
     #[test]
@@ -646,7 +742,8 @@ mod tests {
         let line = describe_running(&st, &st.running[0]);
         assert!(!line.contains("看护"));
         // 仅配置无状态 → 已启动
-        st.meta.insert("watch:10808".into(), r#"{"verify_url":"x"}"#.into());
+        st.meta
+            .insert("watch:10808".into(), r#"{"verify_url":"x"}"#.into());
         let line = describe_running(&st, &st.running[0]);
         assert!(line.contains("已启动"), "got: {line}");
         // 状态独立 key：成功

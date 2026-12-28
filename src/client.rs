@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use serde_json::Value;
 use std::io::Write as IoWrite;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -27,10 +27,13 @@ async fn try_call(cmd: &str, args: serde_json::Value) -> Result<Resp> {
     wr.flush().await?;
     let mut reader = BufReader::new(rd);
     let mut buf = String::new();
-    tokio::time::timeout(std::time::Duration::from_secs(30), reader.read_line(&mut buf))
-        .await
-        .map_err(|_| anyhow!("server 响应超时"))?
-        .map_err(|e| anyhow!("读 server 响应失败: {e}"))?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        reader.read_line(&mut buf),
+    )
+    .await
+    .map_err(|_| anyhow!("server 响应超时"))?
+    .map_err(|e| anyhow!("读 server 响应失败: {e}"))?;
     serde_json::from_str::<Resp>(buf.trim()).map_err(|e| anyhow!("响应解析失败: {e}"))
 }
 
@@ -43,9 +46,13 @@ pub async fn call(cmd: &str, args: serde_json::Value) -> Result<Resp> {
             if connect_ok().await {
                 return Err(e);
             }
-            ensure_server()
-                .await
-                .map_err(|e2| anyhow!("server 不可用且自动拉起失败: {e2}（原始错误: {e}）"))?;
+            ensure_server().await.map_err(|e2| {
+                if store::managed_mode() {
+                    anyhow!("{e2}（原始错误: {e}）")
+                } else {
+                    anyhow!("server 不可用且自动拉起失败: {e2}（原始错误: {e}）")
+                }
+            })?;
             try_call(cmd, args).await
         }
     }
@@ -60,9 +67,24 @@ async fn ensure_server() -> Result<()> {
     if connect_ok().await {
         return Ok(());
     }
-    // systemd 托管模式（proxytool-server.service）下 server 由 systemd 拉起：
+    let wait = server_wait_from_env(std::env::var(WAIT_SERVER_ENV).ok().as_deref());
+    // systemd 托管模式（proxytool-server.service）：只等待，绝不自动拉起第二个 server
+    if store::managed_mode() {
+        if let Some(wait) = wait {
+            let steps = (wait.as_millis() / 100).max(1);
+            for _ in 0..steps {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                if connect_ok().await {
+                    return Ok(());
+                }
+            }
+        }
+        return Err(anyhow!(
+            "proxytool-server.service 不可用（systemd 托管模式不自动拉起）。请检查：systemctl status proxytool-server.service"
+        ));
+    }
     // 触发单元经环境变量要求本进程只等不拉，避免与 systemd 实例抢 socket 双所有者
-    if let Some(wait) = server_wait_from_env(std::env::var(WAIT_SERVER_ENV).ok().as_deref()) {
+    if let Some(wait) = wait {
         let steps = (wait.as_millis() / 100).max(1);
         for _ in 0..steps {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -95,27 +117,34 @@ fn server_wait_from_env(raw: Option<&str>) -> Option<std::time::Duration> {
     (secs > 0).then(|| std::time::Duration::from_secs(secs))
 }
 
-/// 增量读取日志文件新内容打印到 stdout（异步版，不占 executor 线程）
-async fn drain_log(log: &std::path::Path, off: &mut u64) {
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
-    let Ok(meta) = tokio::fs::metadata(log).await else {
-        return;
-    };
-    if meta.len() <= *off {
-        return;
-    }
-    let Ok(mut f) = tokio::fs::File::open(log).await else {
-        return;
-    };
-    if f.seek(std::io::SeekFrom::Start(*off)).await.is_err() {
-        return;
-    }
-    let mut buf = Vec::new();
-    let n = f.read_to_end(&mut buf).await.unwrap_or(0);
-    *off += n as u64;
-    if !buf.is_empty() {
-        std::io::stdout().write_all(&buf).ok();
-        std::io::stdout().flush().ok();
+/// 通过 RPC 增量读取 job 日志并打印到 stdout；返回日志是否已到末尾（not more）
+async fn drain_remote_log(job_id: u64, offset: &mut u64) -> Result<bool> {
+    loop {
+        let resp = try_call(
+            "job.log",
+            serde_json::json!({"job_id": job_id, "offset": *offset, "limit": 65536}),
+        )
+        .await?;
+        if !resp.ok {
+            return Err(anyhow!(
+                resp.error.unwrap_or_else(|| "job 日志查询失败".into())
+            ));
+        }
+        let data = resp.data.unwrap_or_default();
+        let content = data.get("content").and_then(Value::as_str).unwrap_or("");
+        let next = data
+            .get("next_offset")
+            .and_then(Value::as_u64)
+            .unwrap_or(*offset);
+        let more = data.get("more").and_then(Value::as_bool).unwrap_or(false);
+        if !content.is_empty() {
+            print!("{content}");
+            std::io::stdout().flush().ok();
+        }
+        *offset = next;
+        if !more {
+            return Ok(true);
+        }
     }
 }
 
@@ -123,11 +152,11 @@ async fn drain_log(log: &std::path::Path, off: &mut u64) {
 pub async fn run_job(kind: &str, args: serde_json::Value, follow: bool) -> Result<()> {
     let resp = call(kind, args).await?;
     if !resp.ok {
-        return Err(anyhow!(resp.error.unwrap_or_else(|| "job 提交被拒绝".into())));
+        return Err(anyhow!(
+            resp.error.unwrap_or_else(|| "job 提交被拒绝".into())
+        ));
     }
-    let data = resp
-        .data
-        .ok_or_else(|| anyhow!("job 提交无数据"))?;
+    let data = resp.data.ok_or_else(|| anyhow!("job 提交无数据"))?;
     let job_id = data
         .get("job_id")
         .and_then(Value::as_u64)
@@ -141,20 +170,18 @@ pub async fn run_job(kind: &str, args: serde_json::Value, follow: bool) -> Resul
         println!("已提交 job {kind}#{job_id} 日志={log}（后台执行，tail -f 跟踪）");
         return Ok(());
     }
-    let log_path = std::path::PathBuf::from(&log);
     let mut off: u64 = 0;
     loop {
-        drain_log(&log_path, &mut off).await;
+        if let Err(e) = drain_remote_log(job_id, &mut off).await {
+            return Err(anyhow!("读取 job 日志失败（job {job_id}）: {e}"));
+        }
         let status = match try_call("job.status", serde_json::json!({"job_id": job_id})).await {
             Ok(r) if r.ok => r.data.unwrap_or_default(),
             Ok(r) => {
-                drain_log(&log_path, &mut off).await;
                 return Err(anyhow!(r.error.unwrap_or_else(|| "job 查询失败".into())));
             }
             Err(e) => {
-                return Err(anyhow!(
-                    "server 失联，job 可能仍在运行（日志 {log}）: {e}"
-                ));
+                return Err(anyhow!("server 失联，job 可能仍在运行（日志 {log}）: {e}"));
             }
         };
         let running = status
@@ -162,11 +189,9 @@ pub async fn run_job(kind: &str, args: serde_json::Value, follow: bool) -> Resul
             .and_then(Value::as_bool)
             .unwrap_or(true);
         if !running {
-            drain_log(&log_path, &mut off).await;
-            let ok = status
-                .get("ok")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            // 收尾再读一次，确保任务结束前最后一段日志不丢
+            drain_remote_log(job_id, &mut off).await?;
+            let ok = status.get("ok").and_then(Value::as_bool).unwrap_or(false);
             let err = status
                 .get("error")
                 .and_then(|v| v.as_str())

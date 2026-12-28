@@ -1,0 +1,30 @@
+[Unit]
+Description=proxytool TUN transparent proxy
+After=network-online.target proxytool-server.service proxytool.service
+Wants=network-online.target proxytool-server.service
+
+[Service]
+Type=simple
+User=proxytool-tun
+Group=proxytool-tun
+ExecStart=/usr/local/libexec/proxytool/sing-box-tun run -c /etc/proxytool/tun.json
+
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=true
+
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+ProtectKernelLogs=true
+RestrictSUIDSGID=true
+
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

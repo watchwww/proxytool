@@ -159,10 +159,12 @@ pub fn is_reachable(status: u16) -> bool {
 /// 经代理的健康判定：所有"该节点能不能用"的路径（看护/切换/启动验证）共用
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Health {
-    /// 目标站正常响应，且出口不是本机
+    /// 目标站正常响应，且出口不是本机，采样达到质量门槛
     Ok,
-    /// 目标拒绝该出口（按出口 IP 挡），但出口本身能上网：节点在网，换节点也无解
+    /// 出口可用，目标按出口 IP 拒绝页面内容（403/429）：只保活、不参与评分，不计失败
     TargetRefused,
+    /// 出口可用，但没有有效质量样本（空响应、超时、慢速），仅可兜底
+    Degraded,
     /// 确凿不可用
     Dead(DeadCause),
     /// 探针通道连不上：本地实例或配置的问题，与节点无关，须重启实例而非标死节点
@@ -172,15 +174,16 @@ pub enum Health {
 }
 
 /// 健康判定顺带拿到的实测数据，供回写在役节点展示字段
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HealthStats {
+    pub speed_kbps: Option<f64>,
     pub delay_ms: i32,
     pub exit_ip: String,
     pub cc: String,
 }
 
-/// 判定结果 + 实测数据：只有 `Health::Ok` 才带 `stats`，其余分支无可信数据
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 判定结果 + 实测数据：出口已确认时回写质量，降级时清除旧速度
+#[derive(Debug, Clone, PartialEq)]
 pub struct HealthOutcome {
     pub health: Health,
     pub stats: Option<HealthStats>,
@@ -242,10 +245,12 @@ pub async fn health_via_proxy(
     // 编译器的递归深度上限（recursion_depth_exceeding_limit）
     let judge: Pin<Box<dyn Future<Output = HealthOutcome> + Send + '_>> =
         Box::pin(judge_health(probe_port, target, ip_url, local_ip, timeout));
-    tokio::time::timeout(budget, judge).await.unwrap_or(HealthOutcome {
-        health: Health::Uncertain(UncertainCause::ProbeTimeout),
-        stats: None,
-    })
+    tokio::time::timeout(budget, judge)
+        .await
+        .unwrap_or(HealthOutcome {
+            health: Health::Uncertain(UncertainCause::ProbeTimeout),
+            stats: None,
+        })
 }
 
 /// `health_via_proxy` 的判定主体，独立成函数以免 future 嵌套过深
@@ -258,50 +263,65 @@ async fn judge_health(
 ) -> HealthOutcome {
     // 探针通道连不上是实例问题（未就绪/配置过时），不能据此判节点死
     if !probe_channel_alive(probe_port).await {
-        return HealthOutcome { health: Health::InstanceDown, stats: None };
+        return HealthOutcome {
+            health: Health::InstanceDown,
+            stats: None,
+        };
     }
     let proxy = socks_proxy_url(probe_port);
     let ip_timeout = timeout.min(IPINFO_TIMEOUT_SECS);
     // 目标与出口**并行**：出口 IP 无论如何都要拿（判"出口是本机"），
     // 串行等待两个互不依赖的请求只会白白叠加看护延迟
     let (target, exit) = tokio::join!(
-        probe_target(&proxy, target, timeout),
+        http_get_via_socks(&proxy, target, timeout, SPEED_SAMPLE_BYTES),
         probe_exit_ip(&proxy, ip_url, ip_timeout)
     );
-    let target_reachable = target.as_ref().is_some_and(|(s, _)| is_reachable(*s));
+    let target_status = target.map(|(s, _, _)| s);
+    let target_reachable = target_status.is_some_and(is_reachable);
+    let speed = target.and_then(|(s, bytes, ms)| quality_speed(s, bytes, ms));
     // 目标与出口都不通时，先直连对照同一站点：探针站点自己挂了就不能下死亡结论，
     // 否则一次站点抖动会把整池节点标死（2026-09-14 事故的同类风险）
     if exit.is_none()
         && !target_reachable
-        && crate::ipinfo::fetch_my_ip(ip_url, ip_timeout).await.is_err()
+        && crate::ipinfo::fetch_my_ip(ip_url, ip_timeout)
+            .await
+            .is_err()
     {
         return HealthOutcome {
             health: Health::Uncertain(UncertainCause::ExitProbeUnavailable),
             stats: None,
         };
     }
-    let health = decide_health(
+    let mut health = decide_health(
         target_reachable,
         exit.as_ref().map(|(ip, _)| ip.as_str()),
         local_ip,
     );
-    // 判定成功才回写实测数据：拿不到出口 IP 的分支没有可信数据，别污染展示
-    let stats = match (&health, target, exit) {
-        (Health::Ok, Some((_, delay_ms)), Some((exit_ip, cc))) => Some(HealthStats {
-            delay_ms,
-            exit_ip,
-            cc,
-        }),
+    if health == Health::Ok && speed.is_none() {
+        health = without_quality(target_status);
+    }
+    let stats = match (health, exit) {
+        (Health::Ok | Health::Degraded | Health::TargetRefused, Some((exit_ip, cc))) => {
+            Some(HealthStats {
+                speed_kbps: speed,
+                delay_ms: target.map_or(-1, |(_, _, ms)| ms),
+                exit_ip,
+                cc,
+            })
+        }
         _ => None,
     };
     HealthOutcome { health, stats }
 }
 
-/// 经代理探目标站：返回 (状态码, 延迟ms)，只看状态码判可达
-async fn probe_target(proxy: &str, target: &str, timeout: u64) -> Option<(u16, i32)> {
-    http_get_via_socks(proxy, target, timeout, NO_BODY)
-        .await
-        .map(|(s, _, ms)| (s, ms))
+/// 目标可达但没拿到有效速度样本：403/429 是目标方拒绝该出口（链路可用）→ 保活；
+/// 其余（空响应、超时、慢速）才是质量不足
+fn without_quality(status: Option<u16>) -> Health {
+    if status.is_some_and(is_rate_limited) {
+        Health::TargetRefused
+    } else {
+        Health::Degraded
+    }
 }
 
 /// 经代理取出口 IP 与国家码（读响应体解析）
@@ -330,7 +350,7 @@ pub fn decide_health(
             Health::Ok
         }
     } else if exit_ip.is_some() {
-        Health::TargetRefused
+        Health::Degraded
     } else {
         Health::Dead(DeadCause::ExitUnreachable)
     }
@@ -406,9 +426,7 @@ struct ReservedPort(u16);
 impl Drop for ReservedPort {
     fn drop(&mut self) {
         if let Some(ports) = RESERVED_PORTS.get() {
-            let mut ports = ports
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut ports = ports.lock().unwrap_or_else(PoisonError::into_inner);
             ports.remove(&self.0);
         }
     }
@@ -426,9 +444,7 @@ fn pick_free_port() -> Option<ReservedPort> {
         };
         let port = addr.port();
         drop(listener);
-        let mut reserved = ports
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut reserved = ports.lock().unwrap_or_else(PoisonError::into_inner);
         if reserved.insert(port) {
             return Some(ReservedPort(port));
         }
@@ -436,11 +452,28 @@ fn pick_free_port() -> Option<ReservedPort> {
     None
 }
 
-/// 验证/保活只要状态码，不读响应体
+/// 仅取状态码、不读响应体的保活用请求
 pub const NO_BODY: usize = 0;
-/// 测速采样上限：读够即停。够算 KB/s，又不会被大页面拖到超时
-/// （chatgpt.com 首版单次就 558KB，读全文会让慢节点误判成"无响应"）
-pub const SPEED_SAMPLE_BYTES: usize = 256 * 1024;
+/// 看护与测速使用同一采样上限，包含建连时间
+pub const SPEED_SAMPLE_BYTES: usize = 64 * 1024;
+const MIN_SAMPLE_KBPS: f64 = 12.0;
+/// 短页面读完即可，但总耗时超过该值按慢速样本处理
+const SHORT_PAGE_MAX_MS: i32 = 5000;
+
+fn quality_speed(status: u16, bytes: usize, elapsed_ms: i32) -> Option<f64> {
+    if !is_probe_success(status) || bytes == 0 {
+        return None;
+    }
+    let elapsed_ms = elapsed_ms.max(1);
+    let speed = calc_speed_kbps(bytes.min(SPEED_SAMPLE_BYTES), elapsed_ms)?;
+    let fast_enough = if bytes < SPEED_SAMPLE_BYTES {
+        elapsed_ms <= SHORT_PAGE_MAX_MS
+    } else {
+        speed >= MIN_SAMPLE_KBPS
+    };
+    fast_enough.then_some(speed)
+}
+
 /// 出口 IP 查询超时上限：只是附加信息，不该拖慢主流程
 pub const IPINFO_TIMEOUT_SECS: u64 = 8;
 
@@ -492,9 +525,12 @@ pub fn apply_probe_result(node: &mut Node, result: ProbeResult) {
 }
 
 /// 对单个节点启动临时 sing-box 实例，抓取 `probe_url`
-/// 首页可达（2xx/3xx/403/429）→ 存活 + 算速度；首页不通 → 用独立的出口站点兜底判存活，
+/// 首页返回有效内容才参与测速，403/429 仅保活；首页不通 → 用独立的出口站点兜底判存活，
 /// **绝不因目标站拒绝该出口而判死**
-#[allow(clippy::too_many_lines, reason = "探测流程包含启动/请求/清理等步骤，拆分反而增加状态传递成本")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "探测流程包含启动/请求/清理等步骤，拆分反而增加状态传递成本"
+)]
 pub async fn probe_single_node(
     node: &Node,
     probe_url: &str,
@@ -546,7 +582,8 @@ pub async fn probe_single_node(
         .args(["run", "-c", &cfg_path.to_string_lossy()])
         .stdout(std::process::Stdio::from(log_file))
         .stderr(std::process::Stdio::from(log_err))
-        .spawn() else {
+        .spawn()
+    else {
         let _ = std::fs::remove_file(&cfg_path);
         let _ = std::fs::remove_file(&log_path);
         return fail;
@@ -560,17 +597,16 @@ pub async fn probe_single_node(
     }
     let proxy_url = socks_proxy_url(port);
     // 先抓 probe_url，顺带算速度=大小/耗时；
-    // 429/403 是反滥用限流：连接/DNS/TLS 全通，视为首页可用（机房共享出口高发，
-    // 否则整批真可用节点会被误判保活型删除）；失败先重试一次防单次抖动
-    let mut probe = http_get_via_socks(&proxy_url, probe_url, timeout_secs, SPEED_SAMPLE_BYTES).await;
+    // 429/403 说明链路通，但拒绝页不参与评分。
+    // 失败先重试一次防单次抖动
+    let mut probe =
+        http_get_via_socks(&proxy_url, probe_url, timeout_secs, SPEED_SAMPLE_BYTES).await;
     if let Some((status, _, _)) = &probe
         && !is_reachable(*status)
     {
-        probe =
-            http_get_via_socks(&proxy_url, probe_url, timeout_secs, SPEED_SAMPLE_BYTES).await;
+        probe = http_get_via_socks(&proxy_url, probe_url, timeout_secs, SPEED_SAMPLE_BYTES).await;
     } else if probe.is_none() {
-        probe =
-            http_get_via_socks(&proxy_url, probe_url, timeout_secs, SPEED_SAMPLE_BYTES).await;
+        probe = http_get_via_socks(&proxy_url, probe_url, timeout_secs, SPEED_SAMPLE_BYTES).await;
     }
     let mut result = fail.clone();
     let homepage_ok = if let Some((status, bytes_len, latency)) = probe
@@ -578,7 +614,7 @@ pub async fn probe_single_node(
     {
         result.alive = true;
         result.delay_ms = latency.max(1);
-        result.speed_kbps = calc_speed_kbps(bytes_len, latency.max(1));
+        result.speed_kbps = quality_speed(status, bytes_len, latency);
         true
     } else {
         false
@@ -898,7 +934,7 @@ mod tests {
         assert_eq!(decide_health(true, Some("1.2.3.4"), None), Health::Ok);
         assert_eq!(
             decide_health(false, Some("1.2.3.4"), None),
-            Health::TargetRefused
+            Health::Degraded
         );
     }
 
@@ -907,7 +943,7 @@ mod tests {
         // 目标拒绝该出口但出口可用：不判死。这是 2026-09-14 全池标死事故的核心约束
         assert_eq!(
             decide_health(false, Some("5.6.7.8"), Some("1.2.3.4")),
-            Health::TargetRefused
+            Health::Degraded
         );
         assert_eq!(
             decide_health(true, Some("5.6.7.8"), Some("1.2.3.4")),
@@ -925,10 +961,88 @@ mod tests {
     }
 
     #[test]
+    fn test_without_quality_distinguishes_refused_and_slow() {
+        assert_eq!(without_quality(Some(403)), Health::TargetRefused);
+        assert_eq!(without_quality(Some(429)), Health::TargetRefused);
+        assert_eq!(without_quality(Some(200)), Health::Degraded);
+        assert_eq!(without_quality(None), Health::Degraded);
+    }
+
+    #[test]
     fn test_decide_health_target_ok_without_exit_ip_is_uncertain() {
         // 目标可达但出口 IP 没拿到：不能确认流量经节点，不报 Ok（避免假活展示）
         let expected = Health::Uncertain(UncertainCause::ExitIpUnknown);
         assert_eq!(decide_health(true, None, Some("1.2.3.4")), expected);
         assert_eq!(decide_health(true, None, None), expected);
+    }
+}
+
+#[cfg(test)]
+mod quality_tests {
+    use super::*;
+    #[test]
+    fn quality_requires_content() {
+        assert!(quality_speed(200, 65536, 1000).is_some());
+        assert!(quality_speed(200, 65536, 9000).is_none());
+        assert!(quality_speed(200, 500, 1200).is_some());
+        assert!(quality_speed(200, 500, 5200).is_none());
+        for status in [403, 429, 500] {
+            assert!(quality_speed(status, 65536, 100).is_none());
+        }
+        assert!(quality_speed(204, 0, 100).is_none());
+    }
+}
+
+#[cfg(test)]
+mod health_integration {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// 模拟 SOCKS5 代理。目标站只返回 200 和少量正文就断开，出口查询正常。
+    #[tokio::test]
+    async fn truncated_page_with_valid_exit_is_degraded() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            // 探针先检查本地端口是否存活。
+            drop(listener.accept().await.unwrap());
+            for _ in 0..2 {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 1024];
+                conn.read_exact(&mut buf[..3]).await.unwrap();
+                conn.write_all(&[5, 0]).await.unwrap();
+                conn.read_exact(&mut buf[..5]).await.unwrap();
+                assert_eq!(buf[3], 3);
+                let len = usize::from(buf[4]);
+                conn.read_exact(&mut buf[..len + 2]).await.unwrap();
+                let exit = &buf[..len] == b"exit.test";
+                conn.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80])
+                    .await
+                    .unwrap();
+                let mut used = 0;
+                while !buf[..used].ends_with(b"\r\n\r\n") {
+                    let n = conn.read(&mut buf[used..]).await.unwrap();
+                    assert!(n > 0);
+                    used += n;
+                }
+                let response = if exit {
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"ip\":\"192.0.2.1\"}"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 900000\r\n\r\nabc"
+                };
+                conn.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let outcome = health_via_proxy(
+            port,
+            "http://target.test/",
+            "http://exit.test/",
+            Some("192.0.2.2"),
+            3,
+        )
+        .await;
+        server.await.unwrap();
+        assert_eq!(outcome.health, Health::Degraded);
+        assert_eq!(outcome.stats.unwrap().speed_kbps, None);
     }
 }

@@ -117,7 +117,10 @@ pub struct ProbeParams {
 /// 一键全流程参数（CLI 与 RPC 共用；follow 仅 CLI 侧）
 #[derive(Args, Clone, Serialize, Deserialize)]
 #[serde(default)]
-#[allow(clippy::struct_excessive_bools, reason = "CLI 参数 struct 用 bool 表示开关是标准做法")]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "CLI 参数 struct 用 bool 表示开关是标准做法"
+)]
 pub struct AutoParams {
     /// 仅更新指定订阅（缺省全部）
     #[arg(long)]
@@ -272,4 +275,23 @@ pub struct WatchStopArgs {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobIdArgs {
     pub job_id: u64,
+}
+
+/// 订阅列表查询（只读 RPC；CLI 不再直接读 subs.json）
+#[derive(Args, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SubsListParams {
+    /// 订阅清单 JSON 路径（缺省用 server 的默认路径）
+    #[arg(long)]
+    pub subs: Option<String>,
+}
+
+/// job 日志增量读取（只读 RPC；限制在服务端已登记的 job 日志内，不接受任意文件路径）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobLogArgs {
+    pub job_id: u64,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default)]
+    pub limit: usize,
 }

@@ -2,11 +2,9 @@ use std::path::PathBuf;
 
 use crate::model::Settings;
 
-/// config.toml 路径（~/.config/proxytool/config.toml）
+/// config.toml 路径：`store::config_dir()` 下（支持 PROXYTOOL_CONFIG_DIR/托管目录）
 pub fn config_path() -> PathBuf {
-    let dir = dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("proxytool");
+    let dir = crate::store::config_dir();
     std::fs::create_dir_all(&dir).ok();
     dir.join("config.toml")
 }
@@ -69,6 +67,11 @@ include_enabled = false
 #   github.com             域名后缀（覆盖裸域与全部子域）
 #   *.github.com           同上（等价写法，自动去重）
 include = []
+
+# 出口国家过滤：非空时，启动/切换/看护恢复只选择出口国家码命中的节点
+# 国家码为 ISO 两字母代码（不区分大小写），如 ["JP"] 或 ["JP", "US"]；空 = 不限
+# 出口国家来自 probe / ipinfo 实测，未测出国家的节点开启过滤后不会被选中
+countries = []
 "#
     .to_string()
 }
@@ -82,10 +85,21 @@ pub fn load_or_create() -> anyhow::Result<Settings> {
     }
     let s = std::fs::read_to_string(&path)?;
     let settings: Settings = toml::from_str(&s).map_err(|e| {
-        anyhow::anyhow!("配置解析失败 {}: {e}（可删除该文件后重跑以重新生成默认配置）", path.display())
+        anyhow::anyhow!(
+            "配置解析失败 {}: {e}（可删除该文件后重跑以重新生成默认配置）",
+            path.display()
+        )
     })?;
     // include 条目加载期即校验，配置错误尽早暴露
     crate::config_gen::split_include(settings.effective_include())?;
+    for c in &settings.countries {
+        let c = c.trim();
+        if c.len() != 2 || !c.chars().all(|ch| ch.is_ascii_alphabetic()) {
+            return Err(anyhow::anyhow!(
+                "配置 countries 含非法国家码 {c:?}（应为 ISO 两字母国家码，如 JP）"
+            ));
+        }
+    }
     Ok(settings)
 }
 
@@ -97,7 +111,10 @@ pub fn is_bogus_endpoint(addr: &str, port: u16) -> bool {
     if addr.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    #[allow(clippy::option_if_let_else, reason = "match 比 map_or_else 更清晰，两个分支都有副作用逻辑")]
+    #[allow(
+        clippy::option_if_let_else,
+        reason = "match 比 map_or_else 更清晰，两个分支都有副作用逻辑"
+    )]
     match addr.parse::<std::net::IpAddr>() {
         Ok(ip) => match ip {
             std::net::IpAddr::V4(v4) => {
@@ -136,6 +153,7 @@ mod config_tests {
         assert_eq!(s.update_cooldown_secs, 300);
         assert!(!s.include_enabled);
         assert!(s.include.is_empty());
+        assert!(s.countries.is_empty());
     }
 
     #[test]
@@ -173,6 +191,19 @@ include = ["github.com", "*.github.com", "172.64.128.0/20", "2606:4700:cf1::/48"
         assert!(crate::config_gen::split_include(&["10.0.0.0/33".to_string()]).is_err());
         assert!(crate::config_gen::split_include(&["::1/129".to_string()]).is_err());
         assert!(crate::config_gen::split_include(&["not a cidr/xx".to_string()]).is_err());
+    }
+
+    #[test]
+    fn test_countries_parse() {
+        let s: Settings = toml::from_str(
+            r#"test_concurrency = 32
+page_size = 1000
+ip_api_url = "https://api.ip.sb/geoip"
+countries = ["jp"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(s.countries, vec!["jp"]);
     }
 
     #[test]

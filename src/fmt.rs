@@ -153,7 +153,10 @@ pub fn parse_cred(cred: &str) -> Result<CredInfo> {
             && let Ok(v) = serde_json::from_str::<Value>(&js)
         {
             // vmess JSON 的 id 字段即 uuid
-            let userinfo = v.get("id").and_then(|x| x.as_str()).map(ToString::to_string);
+            let userinfo = v
+                .get("id")
+                .and_then(|x| x.as_str())
+                .map(ToString::to_string);
             return Ok(CredInfo {
                 query: legacy_vmess_query(&v),
                 userinfo,

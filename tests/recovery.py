@@ -59,7 +59,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
 with tempfile.TemporaryDirectory(prefix="proxytool-test-") as tmp:
     root = Path(tmp)
     env = dict(os.environ, XDG_CONFIG_HOME=tmp + "/config", XDG_DATA_HOME=tmp + "/data",
-               PROXYTOOL_WAIT_SERVER_SECS="3", NO_PROXY="*", no_proxy="*")
+               PROXYTOOL_MANAGED="0", PROXYTOOL_WAIT_SERVER_SECS="3", NO_PROXY="*", no_proxy="*")
     env = {k: v for k, v in env.items() if not k.lower().endswith("_proxy")}
     conf = root / "config/proxytool"
     conf.mkdir(parents=True)

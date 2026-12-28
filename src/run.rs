@@ -1,9 +1,9 @@
 use anyhow::{Result, anyhow};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, id};
-use std::cmp::Reverse;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime};
 use tokio::{
@@ -23,10 +23,7 @@ pub fn generate_config_path() -> PathBuf {
     let dir = crate::store::singbox_dir();
     let seq = CONFIG_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     // pid+seq 保证唯一：探测批内多个 sing-box 并发，且 stop 按此路径删配置
-    dir.join(format!(
-        "singbox-{}-{seq}.json",
-        id()
-    ))
+    dir.join(format!("singbox-{}-{seq}.json", id()))
 }
 
 /// 端口当前能否连上（单次探测 100ms）
@@ -177,7 +174,10 @@ pub fn is_pid_alive(pid: u32) -> bool {
     if !Path::new(&base).exists() {
         return false;
     }
-    #[allow(clippy::option_if_let_else, reason = "match 比 map_or_else 更清晰，Ok/Err 语义明确")]
+    #[allow(
+        clippy::option_if_let_else,
+        reason = "match 比 map_or_else 更清晰，Ok/Err 语义明确"
+    )]
     match fs::read(format!("{base}/cmdline")) {
         Ok(b) => {
             let s = String::from_utf8_lossy(&b).to_ascii_lowercase();
@@ -221,8 +221,20 @@ pub fn kill_pid(pid: u32, force: bool) -> Result<()> {
 }
 
 /// 进程 cmdline 是否本数据目录下的 sing-box（用于识别孤儿）
-pub fn is_stray_singbox(cmdline: &str, data_dir: &str) -> bool {
-    cmdline.contains("sing-box") && cmdline.contains(data_dir)
+pub fn is_stray_singbox(cmdline: &str, data_dir: &Path) -> bool {
+    // /proc 的参数以空字节分隔，按路径组件匹配，避免误杀同名前缀的独立实例。
+    let mut args = cmdline.split('\0');
+    let Some(bin) = args.next() else { return false };
+    if Path::new(bin)
+        .file_name()
+        .is_none_or(|name| name != "sing-box")
+        || args.next() != Some("run")
+        || args.next() != Some("-c")
+    {
+        return false;
+    }
+    args.next()
+        .is_some_and(|config| Path::new(config).starts_with(data_dir))
 }
 
 /// 回收本数据目录下、但不归当前 running 表存活条目所有的 sing-box 孤儿
@@ -232,7 +244,6 @@ pub fn reap_stray_singboxes(data_dir: &Path, live_pids: &HashSet<u32>) {
     let Ok(rd) = fs::read_dir("/proc") else {
         return;
     };
-    let data_dir = data_dir.to_string_lossy();
     for e in rd.flatten() {
         let Ok(pid_s) = e.file_name().to_string_lossy().parse::<u32>() else {
             continue;
@@ -244,7 +255,7 @@ pub fn reap_stray_singboxes(data_dir: &Path, live_pids: &HashSet<u32>) {
             continue;
         };
         let cmd = String::from_utf8_lossy(&cmd);
-        if is_stray_singbox(&cmd, &data_dir) {
+        if is_stray_singbox(&cmd, data_dir) {
             eprintln!("回收孤儿 sing-box pid={pid_s}");
             let _ = kill_pid(pid_s, false);
         }
@@ -266,8 +277,7 @@ pub fn prune_old_files(dir: &Path, keep: usize, prefix: &str, exclude: &[PathBuf
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
-    let mut groups: HashMap<String, (SystemTime, Vec<PathBuf>)> =
-        HashMap::new();
+    let mut groups: HashMap<String, (SystemTime, Vec<PathBuf>)> = HashMap::new();
     for e in rd.flatten() {
         let p = e.path();
         let name = p.file_name().and_then(|x| x.to_str()).unwrap_or("");
@@ -329,9 +339,9 @@ pub fn select_stop_indices(ports: &[u16], port: Option<u16>, all: bool) -> Resul
 
 #[cfg(test)]
 mod run_new_tests {
+    use super::*;
     use std::env;
     use std::net::TcpListener;
-    use super::*;
     #[test]
     fn test_pid_alive_self_and_bogus() {
         // 自身不是 sing-box 进程，应判死；极大 pid 不存在
@@ -409,17 +419,16 @@ mod run_new_tests {
 
     #[test]
     fn test_is_stray_singbox() {
-        let dir = "/home/was/.local/share/proxytool";
-        let own = "/home/was/.local/bin/sing-box run -c /home/was/.local/share/proxytool/singbox-1-2-3.json";
+        let dir = std::path::Path::new("/home/was/.local/share/proxytool");
+        let own = "/home/was/.local/bin/sing-box\0run\0-c\0/home/was/.local/share/proxytool/logs/singbox/test.json\0";
         assert!(is_stray_singbox(own, dir));
-        // 配置在别的目录
         assert!(!is_stray_singbox(
-            "/home/was/.local/bin/sing-box run -c /other/x.json",
+            &own.replace("proxytool/", "proxytool-11808/data/proxytool/"),
             dir
         ));
-        // 非 sing-box 进程，即便路径命中
+        assert!(!is_stray_singbox(&own.replace("proxytool/", "other/"), dir));
         assert!(!is_stray_singbox(
-            "other-bin run -c /home/was/.local/share/proxytool/x.json",
+            &own.replace("bin/sing-box", "bin/other"),
             dir
         ));
     }

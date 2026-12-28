@@ -1,8 +1,8 @@
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
 
@@ -25,7 +25,10 @@ pub struct PortGuard<'a> {
 }
 
 impl PortLocks {
-    #[allow(clippy::significant_drop_tightening, reason = "MutexGuard 需持有到 PortGuard 构建完成")]
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "MutexGuard 需持有到 PortGuard 构建完成"
+    )]
     pub fn acquire(&self, ports: &[u16], owner: &str) -> Result<PortGuard<'_>> {
         // 探针端口与业务端口同属一个 sing-box 实例，必须一起锁：否则别的任务能抢走探针通道
         let ports: Vec<u16> = ports
@@ -123,12 +126,14 @@ impl Ctx {
     /// 探针端口、`ip_api_url`、本机 IP 基线都在内部取齐：调用方各自组装参数迟早会漏一项，
     /// 造出"看护说在线、切换说已死"的自相残杀
     pub async fn health_of(&self, port: u16, target: &str, timeout: u64) -> tester::Health {
-        self.health_outcome(port, target, timeout).await.health
-    }
-
-    /// 判定并把实测延迟/出口 IP 回写在役节点（消除 store 里 -1ms/ip=- 的假活展示）。
-    /// health_of 也走这里，所有调用点自动获得回写，无需各自重复探测出口 IP。
-    async fn health_outcome(&self, port: u16, target: &str, timeout: u64) -> tester::HealthOutcome {
+        let serving = self
+            .state
+            .read()
+            .await
+            .running
+            .iter()
+            .find(|r| r.port == port)
+            .cloned();
         let settings = self.settings().await;
         let local_ip = self.local_public_ip().await;
         let outcome = tester::health_via_proxy(
@@ -139,35 +144,54 @@ impl Ctx {
             timeout,
         )
         .await;
-        if outcome.health == tester::Health::Ok && let Some(stats) = &outcome.stats {
-            self.record_health_stats(port, stats).await;
+        if let (Some(row), Some(stats)) = (serving, outcome.stats)
+            && let Err(e) = self.record_health_stats(&row, stats).await
+        {
+            crate::say!("端口 {port} 探测结果写入失败：{e:#}");
         }
-        outcome
+        outcome.health
     }
 
-    /// 回写实测数据到该端口在役节点；无映射或写失败都不影响判定本身
-    async fn record_health_stats(&self, port: u16, stats: &tester::HealthStats) {
-        let node_id = {
-            let st = self.snapshot().await;
-            st.running
+    /// 只更新发起探测时的实例。切换期间返回的旧数据不能覆盖新节点。
+    async fn record_health_stats(
+        &self,
+        row: &RunningProxy,
+        stats: tester::HealthStats,
+    ) -> Result<()> {
+        let _w = self.write_mu.lock().await;
+        let mut node = {
+            let st = self.state.read().await;
+            if !st
+                .running
                 .iter()
-                .find(|r| r.port == port)
-                .map(|r| r.node_id.clone())
+                .any(|r| r.port == row.port && r.pid == row.pid && r.node_id == row.node_id)
+            {
+                return Ok(());
+            }
+            let Some(n) = st.nodes.iter().find(|n| n.id == row.node_id) else {
+                return Ok(());
+            };
+            n.clone()
         };
-        let Some(node_id) = node_id else { return; };
-        let now = chrono::Utc::now();
-        let _ = self
-            .replace_all(|st| {
-                if let Some(n) = st.nodes.iter_mut().find(|n| n.id == node_id) {
-                    n.alive = true;
-                    n.probed = true;
-                    n.delay_ms = stats.delay_ms;
-                    n.exit_ip = Some(stats.exit_ip.clone());
-                    n.cc = Some(stats.cc.clone());
-                    n.last_test_at = Some(now);
-                }
-            })
-            .await;
+        node.alive = true;
+        node.probed = true;
+        node.delay_ms = stats.delay_ms;
+        node.speed_kbps = stats.speed_kbps;
+        node.exit_ip = Some(stats.exit_ip);
+        node.cc = Some(stats.cc);
+        node.last_test_at = Some(chrono::Utc::now());
+        self.db.exec(DbOp::UpsertNodes(vec![node.clone()])).await?;
+        if let Some(slot) = self
+            .state
+            .write()
+            .await
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == node.id)
+        {
+            *slot = node;
+        }
+        Ok(())
     }
 
     /// 占住端口（ guard 存活期间有效；同一任务内不可重入，auto 调 stop 走 `stop_inner` 直调）
@@ -183,7 +207,9 @@ impl Ctx {
         let _w = self.write_mu.lock().await;
         let mut next = self.state.read().await.clone();
         f(&mut next);
-        self.db.exec(DbOp::ReplaceAll(Box::new(next.clone()))).await?;
+        self.db
+            .exec(DbOp::ReplaceAll(Box::new(next.clone())))
+            .await?;
         *self.state.write().await = next;
         Ok(())
     }
@@ -249,7 +275,9 @@ impl Ctx {
         if let Some(r) = next.running.iter_mut().find(|r| r.port == port) {
             r.node_id = id.to_string();
         }
-        self.db.exec(DbOp::SetRunningNode(port, id.to_string())).await?;
+        self.db
+            .exec(DbOp::SetRunningNode(port, id.to_string()))
+            .await?;
         *self.state.write().await = next;
         Ok(())
     }

@@ -1,0 +1,27 @@
+[Unit]
+Description=proxytool proxy on :10808（触发 system 托管 server 拉起代理）
+After=network-online.target proxytool-server.service
+Wants=network-online.target proxytool-server.service
+PartOf=proxytool-server.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=proxytool
+Group=proxytool
+
+Environment=HOME=/var/lib/proxytool
+Environment=PROXYTOOL_MANAGED=1
+Environment=PROXYTOOL_CONFIG_DIR=/var/lib/proxytool/config
+Environment=PROXYTOOL_DATA_DIR=/var/lib/proxytool/data
+Environment=PROXYTOOL_SOCKET=/run/proxytool/server.sock
+Environment=PROXYTOOL_WAIT_SERVER_SECS=30
+Environment=PATH=/usr/local/libexec/proxytool:/usr/local/bin:/usr/bin:/bin
+
+ExecStart=/usr/local/libexec/proxytool/proxytool run --port 10808 --retries 3
+ExecStop=/usr/local/libexec/proxytool/proxytool stop --port 10808
+TimeoutStartSec=infinity
+TimeoutStopSec=60s
+
+[Install]
+WantedBy=multi-user.target
