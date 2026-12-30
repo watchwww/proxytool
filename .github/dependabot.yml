@@ -12,3 +12,9 @@ updates:
     schedule:
       interval: "weekly"
     versioning-strategy: lockfile-only
+
+  # GitHub Actions 依赖（CI 工作流）。
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"

@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust 测试与构建
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v7
+
+      - name: 安装 Rust nightly 工具链
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt
+
+      - name: 缓存 Cargo 构建产物
+        uses: Swatinem/rust-cache@v2
+
+      - name: 检查代码格式
+        run: cargo fmt --all -- --check
+
+      - name: 运行 Workspace 测试
+        run: cargo test --workspace --locked
+
+      - name: 构建 Release 二进制
+        run: cargo build --release --locked
+
+  scripts:
+    name: 部署与回归脚本检查
+    runs-on: ubuntu-latest
+    env:
+      SING_BOX_VERSION: "1.14.12"
+      SING_BOX_SHA256: "46c37c49897680f296d2af2b142ddc02fce6f9db139ffbf51b61389f6c22be2a"
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v7
+
+      - name: 校验 Shell 脚本语法
+        run: |
+          bash -n \
+            deploy/scripts/lib.sh \
+            deploy/scripts/install-server.sh \
+            deploy/scripts/install-tun.sh \
+            deploy/scripts/uninstall-server.sh \
+            deploy/scripts/migrate-systemd.sh \
+            scripts/agy-proxy.sh \
+            scripts/test-tun.sh \
+            scripts/verify-f4-root.sh
+
+      - name: 运行无 root 回归脚本
+        run: |
+          bash scripts/test-tun.sh
+          python3 scripts/test-verify-migration.py
+          python3 scripts/test-verify-f4-root.py
+          python3 scripts/test-agy-probe.py
+
+      - name: 安装并校验 sing-box
+        run: |
+          archive="sing-box-${SING_BOX_VERSION}-linux-amd64.tar.gz"
+          curl -fsSL -o "/tmp/${archive}" \
+            "https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/${archive}"
+          echo "${SING_BOX_SHA256}  /tmp/${archive}" | sha256sum -c -
+          tar -xzf "/tmp/${archive}" -C /tmp
+          sudo install -o root -g root -m 0755 "/tmp/sing-box-${SING_BOX_VERSION}-linux-amd64/sing-box" /usr/local/bin/sing-box
+          rm -rf "/tmp/${archive}" "/tmp/sing-box-${SING_BOX_VERSION}-linux-amd64"
+          sing-box version
+
+      - name: 运行 sing-box 分流规则测试
+        run: python3 scripts/test-tun-routing.py
