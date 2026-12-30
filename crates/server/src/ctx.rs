@@ -13,8 +13,8 @@ use proxytool_core::model::{
     SubscriptionRecord, WatchStatus,
 };
 use proxytool_core::policy::{
-    SettingsDiff, apply_settings_patch, reset_settings_fields, validate_subscription_name,
-    validate_subscription_url,
+    SettingsDiff, apply_settings_patch, reset_settings_fields, validate_settings,
+    validate_subscription_name, validate_subscription_url,
 };
 use proxytool_core::store::{self, InvalidateScope};
 
@@ -127,6 +127,8 @@ impl Ctx {
         std::fs::create_dir_all(paths.singbox_dir())?;
         let conn = store::open_db_at(&paths.db_path())?;
         let state = store::load_state_from_conn(&conn)?;
+        validate_settings(&state.settings)
+            .map_err(|e| anyhow!("数据库 settings 校验失败，拒绝启动：{e:#}"))?;
         let deployment = paths.deployment.clone();
         let (orphan_done_tx, orphan_done_rx) = watch::channel(false);
         Ok(Arc::new(Self {
@@ -865,6 +867,29 @@ mod tests {
             .await
             .unwrap();
         assert!(ctx.snapshot().await.nodes[0].is_unknown());
+    }
+
+    #[tokio::test]
+    async fn open_rejects_invalid_settings_in_sqlite() {
+        let root = std::env::temp_dir().join(format!(
+            "proxytool-ctx-badcfg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = Paths::under_root(&root, "main").unwrap();
+        let conn = store::open_db_at(&paths.db_path()).unwrap();
+        conn.execute("UPDATE settings SET probe_timeout = 0 WHERE id = 1", [])
+            .unwrap();
+        drop(conn);
+        let err = Ctx::open_with_git_hosts(paths, vec![])
+            .err()
+            .expect("启动加载非法 settings 必须失败")
+            .to_string();
+        assert!(err.contains("settings 校验失败"), "意外错误：{err}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

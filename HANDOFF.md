@@ -21,3 +21,5 @@
 2. 验证 E01/E08：普通 `proxytool-client` 成员无需 sudo 完成 `settings set` / `sub add` / `proxy update`；`proxytool-main` 无法连接 `/run/proxytool/backup/server.sock`（反之亦然）；普通用户无法读取 `/var/lib/proxytool/<server>/data/`。
 3. 验证 E10：正常 `sudo systemctl stop proxytool-server@main` 无残留 sing-box 进程；对 `proxytool-server@main` 发送 `SIGKILL` 后重启能验证并接管持久 Proxy、回收临时 Proxy。
 4. 验证 E12：`proxytool-tun.service` 仅持有 `CAP_NET_ADMIN`、`exclude_uid` 包含全部 Server UID 与 `proxytool-tun` UID，以及 `main` 上游故障时命中规则流量失败关闭。
+5. 迁移完整性仅证明历史节点数据未丢失，不能证明旧测量符合 ADR-0005 新口径；验收后请执行 `proxytool --server main probe` 与 `proxytool --server backup probe` 重新验证节点（无需新增数据库字段）。
+6. 隔离 Fedora VM/测试机可使用 `sudo scripts/verify-f4-root.sh --i-am-isolated-test-host ...` 一键执行 F401–F409 并收集报告目录。

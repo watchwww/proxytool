@@ -618,7 +618,10 @@ preflight() {
 	fi
 
 	for target in "$MAIN_BASE" "$BACKUP_BASE" "$MAIN_BIN_DIR" "$BACKUP_BIN_DIR" \
-		"$RUN_ROOT/main" "$RUN_ROOT/backup" "$SERVER_UNIT_TEMPLATE" "$OLD_SYS_UNIT" "$OLD_PROXY_UNIT"; do
+		"$RUN_ROOT/main" "$RUN_ROOT/backup" "$SERVER_UNIT_TEMPLATE" \
+		"$SYSTEMD_UNIT_DIR/proxytool-server@main.service" \
+		"$SYSTEMD_UNIT_DIR/proxytool-server@backup.service" \
+		"$OLD_SYS_UNIT" "$OLD_PROXY_UNIT"; do
 		case "$target" in
 		"$OLD_SYS_UNIT" | "$OLD_PROXY_UNIT") ;;
 		*)
@@ -1094,6 +1097,8 @@ record_initial_state() {
 	state_set old_sys_data_meta str "$(path_meta "$OLD_SYS_DATA")"
 	state_set old_sys_ssh_meta str "$(path_meta "$OLD_SYS_SSH")"
 
+	state_set main_base_existed bool "$(path_exists "$MAIN_BASE" && echo true || echo false)"
+	state_set backup_base_existed bool "$(path_exists "$BACKUP_BASE" && echo true || echo false)"
 	state_set main_user_existed bool "$(id -u "$MAIN_USER" >/dev/null 2>&1 && echo true || echo false)"
 	state_set main_group_existed bool "$(getent group "$MAIN_GROUP" >/dev/null 2>&1 && echo true || echo false)"
 	state_set backup_user_existed bool "$(id -u "$BACKUP_USER" >/dev/null 2>&1 && echo true || echo false)"
@@ -1152,6 +1157,8 @@ apply_legacy_settings_offline() {
 	local unit="proxytool-server@$server.service"
 	local db="$STATE_ROOT/$server/data/state.db"
 	echo "== 停机写入 $server 旧 config.toml 有效 settings（避免触发测量误失效） =="
+	local pid
+	pid="$(system_prop "$unit" MainPID)"
 	"$SYSTEMCTL" stop "$unit" || fail "停止 $unit 以写入旧 settings 失败"
 	local i active
 	for i in $(seq 1 40); do
@@ -1160,6 +1167,12 @@ apply_legacy_settings_offline() {
 		sleep 0.25
 	done
 	[[ "$active" == "inactive" || "$active" == "failed" ]] || fail "$unit 未停止（ActiveState=$active）"
+	wait_pid_gone "$pid" "$unit"
+	local db_re bin_re
+	db_re="$(regex_escape "$db")"
+	bin_re="$(regex_escape "$LIBEXEC_ROOT/$server/proxytool-server")"
+	wait_writers_stopped "$server 离线导入" "$db_re" "$db_re" "$bin_re" ||
+		fail "$server 仍有数据库写入者未退出，拒绝离线写入 settings"
 	python3 "$SCRIPT_DIR/verify-migration.py" --apply-settings "$db" "$src/config.toml" ||
 		fail "$server 写入旧 config.toml 到 SQLite settings 失败"
 	local f
@@ -1714,6 +1727,8 @@ do_migrate() {
 		echo "      如需恢复 TUN 运行：sudo systemctl enable --now $TUN_UNIT_NAME" >&2
 	fi
 	echo "11808 SSH：复用登录用户私钥副本 $BACKUP_SSH/clone_key（0600）；保留原账号权限，非最小权限 Deploy key。"
+	echo "注意：迁移完整性仅证明历史节点数据未丢失，不能证明旧测量符合 ADR-0005 新口径。"
+	echo "      验收后请执行 proxytool --server main probe 与 proxytool --server backup probe 重新验证。"
 	echo "手动回滚：sudo $0 --rollback --backup-dir $BACKUP_DIR"
 	echo "常规检查：proxytool --server main status && proxytool --server backup status"
 }
@@ -1896,7 +1911,11 @@ restore_old_binaries() {
 remove_new_deployment_files_and_accounts() {
 	local server
 	for server in main backup; do
-		rm -rf "$STATE_ROOT/$server" || rb_fail "删除新部署目录 $STATE_ROOT/$server 失败"
+		if ! state_bool "${server}_base_existed"; then
+			rm -rf "$STATE_ROOT/$server" || rb_fail "删除新部署目录 $STATE_ROOT/$server 失败"
+		else
+			echo "保留迁移前已存在的目录：$STATE_ROOT/$server"
+		fi
 		rm -rf "$LIBEXEC_ROOT/$server" || rb_fail "删除新部署二进制目录 $LIBEXEC_ROOT/$server 失败"
 		rm -rf "$RUN_ROOT/$server" || rb_fail "删除新部署运行目录 $RUN_ROOT/$server 失败"
 	done

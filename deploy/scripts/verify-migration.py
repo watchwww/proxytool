@@ -220,7 +220,9 @@ def apply_legacy_settings(db_path: str, config_toml: str) -> None:
             cur = conn.execute(f"UPDATE settings SET {assignments} WHERE id = 1", vals)
             if cur.rowcount != 1:
                 raise SystemExit(f"更新 settings 影响行数异常：{cur.rowcount}（预期 1）")
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if not row or row[0] != 0 or row[1] != row[2]:
+            raise SystemExit(f"SQLite wal_checkpoint(TRUNCATE) 未完成：{row}")
     finally:
         conn.close()
 
