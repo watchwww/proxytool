@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# F401-F409 root 级隔离验收脚本（仅限独立 Fedora 虚拟机/测试机执行，严禁在生产宿主机运行）
+# F401-F409 root 级隔离验收脚本（仅限独立 Linux/systemd 虚拟机或测试机执行，严禁在生产宿主机运行）
 #
 # 用法：
 #   sudo scripts/verify-f4-root.sh --i-am-isolated-test-host \

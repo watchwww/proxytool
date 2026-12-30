@@ -9,21 +9,32 @@ StartLimitBurst=5
 Type=simple
 User=proxytool-tun
 Group=proxytool-tun
-ExecStartPre=/usr/local/libexec/proxytool/wait-proxy-ready
+# wait-proxy-ready 仅做本地 SOCKS5 握手，运行前剥离 inheritable/ambient capability，确保不持有 CAP_NET_ADMIN。
+ExecStartPre=/usr/bin/setpriv --inh-caps=-all --ambient-caps=-all -- /usr/local/libexec/proxytool/wait-proxy-ready
 ExecStart=/usr/local/libexec/proxytool/sing-box-tun run -c /etc/proxytool/tun.json
 
 AmbientCapabilities=CAP_NET_ADMIN
 CapabilityBoundingSet=CAP_NET_ADMIN
 NoNewPrivileges=true
 
+UMask=0077
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+# TUN 需访问 /dev/net/tun，因此不启用 PrivateDevices=true。
+ProtectHostname=true
+ProtectClock=true
 ProtectKernelModules=true
 ProtectKernelTunables=true
 ProtectControlGroups=true
 ProtectKernelLogs=true
 RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+SystemCallArchitectures=native
+# 目标宿主机验收 S06 时请验证 auto_route/auto_redirect/auto_detect_interface 在此地址族集合下正常。
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_PACKET
 
 # 等待的 Proxy Ready 超时后失败退出，由 systemd 在 StartLimit 范围内有限重试。
 Restart=on-failure

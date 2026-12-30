@@ -138,3 +138,133 @@ fn unprivileged_direct_server_runs_rpc_and_fails_closed_on_git_hosts() {
     assert!(!sock_path.exists(), "退出后应清理 Socket 文件");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// S01 + S02：在 umask=0022 环境下直接运行 Server，并预置宽权限历史目录/文件，
+/// 验证 Socket、DB、WAL/SHM、锁文件、日志与目录最终均为 0600/0700。
+#[test]
+fn unprivileged_direct_under_umask_0022_protects_files_and_socket() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!(
+        "proxytool-umask0022-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let data_dir = root.join("data");
+    let logs_dir = data_dir.join("logs");
+    let sock_path = root.join("run/server.sock");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+    let old_log = logs_dir.join("job-0-old.log");
+    std::fs::write(&old_log, "legacy").unwrap();
+    std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&logs_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&old_log, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let mut child = Command::new("sh")
+        .args([
+            "-c",
+            "umask 0022 && exec \"$1\"",
+            "_",
+            env!("CARGO_BIN_EXE_proxytool-server"),
+        ])
+        .env("PROXYTOOL_DEPLOYMENT", "umask-test")
+        .env("PROXYTOOL_DATA_DIR", &data_dir)
+        .env("PROXYTOOL_SOCKET", &sock_path)
+        .env_remove("NOTIFY_SOCKET")
+        .env_remove("PROXYTOOL_SOCKET_GROUP")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("在 umask 0022 下启动 proxytool-server 失败");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !sock_path.exists() && Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("proxytool-server 提前退出：{status}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(sock_path.exists(), "Socket 未出现");
+    // 发起一次 RPC 触发 SQLite WAL 写入后再检查全部文件权限
+    let hello = rpc_call(
+        &sock_path,
+        "hello",
+        json!({ "protocol_version": RPC_VERSION }),
+    );
+    assert_eq!(hello.status, proxytool_protocol::OpStatus::Applied);
+    let set_resp = rpc_call(&sock_path, "settings.set", json!({ "probe_timeout": 8 }));
+    assert_eq!(set_resp.status, proxytool_protocol::OpStatus::Applied);
+
+    let mode =
+        |p: &std::path::Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&sock_path), 0o600, "无组模式 Socket 必须为 0600");
+    assert_eq!(mode(&data_dir), 0o700, "data_dir 必须收紧为 0700");
+    assert_eq!(mode(&logs_dir), 0o700, "logs_dir 必须收紧为 0700");
+    assert_eq!(
+        mode(&data_dir.join("logs/singbox")),
+        0o700,
+        "singbox_dir 必须为 0700"
+    );
+    assert_eq!(mode(&old_log), 0o600, "历史宽权限日志必须收紧为 0600");
+    assert_eq!(
+        mode(&data_dir.join("server.lock")),
+        0o600,
+        "server.lock 必须为 0600"
+    );
+    assert_eq!(
+        mode(&data_dir.join("state.db")),
+        0o600,
+        "state.db 必须为 0600"
+    );
+    for suffix in ["state.db-wal", "state.db-shm"] {
+        let p = data_dir.join(suffix);
+        if p.exists() {
+            assert_eq!(mode(&p), 0o600, "{suffix} 必须为 0600");
+        }
+    }
+
+    let _ = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    let exit = child.wait().unwrap();
+    assert!(exit.success());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// S03：若 Server 进程属于 PROXYTOOL_SOCKET_GROUP 指定的组，必须拒绝启动。
+#[test]
+fn server_refuses_to_start_when_in_socket_group() {
+    let out = Command::new("id")
+        .arg("-gn")
+        .output()
+        .expect("读取当前主组失败");
+    assert!(out.status.success());
+    let primary_group = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    assert!(!primary_group.is_empty());
+
+    let root = std::env::temp_dir().join(format!(
+        "proxytool-group-reject-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let res = Command::new(env!("CARGO_BIN_EXE_proxytool-server"))
+        .env("PROXYTOOL_DEPLOYMENT", "group-test")
+        .env("PROXYTOOL_DATA_DIR", root.join("data"))
+        .env("PROXYTOOL_SOCKET", root.join("run/server.sock"))
+        .env("PROXYTOOL_SOCKET_GROUP", &primary_group)
+        .output()
+        .expect("启动 proxytool-server 失败");
+    assert!(!res.status.success(), "混入访问组的 Server 必须拒绝启动");
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(
+        stderr.contains("安全边界冲突"),
+        "stderr 应说明组隔离冲突：{stderr}"
+    );
+    assert!(!root.join("run/server.sock").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}

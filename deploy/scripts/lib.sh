@@ -21,6 +21,7 @@ SERVER_UNIT_PREFIX="proxytool-server@"
 STATE_ROOT="$ROOT/var/lib/proxytool"
 LIBEXEC_ROOT="$ROOT/usr/local/libexec/proxytool"
 RUN_ROOT="$ROOT/run/proxytool"
+TMPFILES_DIR="$ROOT/etc/tmpfiles.d"
 TUN_CONFIG_DIR="$ROOT/etc/proxytool"
 TUN_CONFIG="$TUN_CONFIG_DIR/tun.json"
 TUN_EXCLUDE_FILE="$TUN_CONFIG_DIR/tun-exclude.txt"
@@ -101,6 +102,72 @@ ensure_client_group() {
 	if ! getent group "$CLIENT_GROUP" >/dev/null 2>&1; then
 		groupadd --system "$CLIENT_GROUP" || fail "创建系统组 $CLIENT_GROUP 失败"
 	fi
+}
+
+# 禁止 Server 专用用户属于 proxytool-client 控制面管理组（主组、附加组与组成员列表均不得命中）。
+ensure_server_not_in_client_group() {
+	local user="$1"
+	id -u "$user" >/dev/null 2>&1 || return 0
+	local group_entry client_gid members
+	group_entry="$(getent group "$CLIENT_GROUP" || true)"
+	[[ -n "$group_entry" ]] || return 0
+	client_gid="$(printf '%s\n' "$group_entry" | cut -d: -f3)"
+	members="$(printf '%s\n' "$group_entry" | cut -d: -f4)"
+	if id -G "$user" 2>/dev/null | tr ' ' '\n' | grep -qx "$client_gid"; then
+		fail "安全边界冲突：Server 用户 $user 不得属于组 $CLIENT_GROUP（gid=$client_gid）"
+	fi
+	if [[ ",$members," == *",$user,"* ]]; then
+		fail "安全边界冲突：Server 用户 $user 不得出现在组 $CLIENT_GROUP 成员列表中"
+	fi
+}
+
+# 校验系统级可执行文件及其父目录均由 root 持有、非符号链接且不可被非 root 写入（S04）。
+validate_trusted_root_executable() {
+	local path="$1"
+	[[ -n "$path" ]] || fail "可执行文件路径为空"
+	[[ ! -L "$path" ]] || fail "可执行文件不能是符号链接：$path"
+	[[ -f "$path" && -x "$path" ]] || fail "可执行文件不存在或不可执行：$path"
+	local uid mode
+	uid="$(stat -c '%u' "$path")"
+	mode="$(stat -c '%a' "$path")"
+	[[ "$uid" == "0" ]] || fail "受信任可执行文件必须属于 root（当前 uid=$uid）：$path"
+	if (( (8#$mode & 8#022) != 0 )); then
+		fail "受信任可执行文件不能对组或其他用户可写：$path（mode $mode）"
+	fi
+	local stop_dir="${ROOT:-/}"
+	local cur
+	cur="$(dirname "$path")"
+	while true; do
+		[[ ! -L "$cur" ]] || fail "受信任可执行文件的父目录不能是符号链接：$cur"
+		uid="$(stat -c '%u' "$cur")"
+		mode="$(stat -c '%a' "$cur")"
+		[[ "$uid" == "0" ]] || fail "受信任可执行文件的父目录必须属于 root（当前 uid=$uid）：$cur"
+		if (( (8#$mode & 8#022) != 0 )); then
+			fail "受信任可执行文件的父目录不能对组或其他用户可写：$cur（mode $mode）"
+		fi
+		[[ "$cur" == "$stop_dir" || "$cur" == "/" ]] && break
+		cur="$(dirname "$cur")"
+	done
+}
+
+# 提示源二进制非 root 持有或可被非 root 修改（脚本不会以 root 执行源文件）。
+warn_if_untrusted_source() {
+	local path="$1" label="${2:-二进制}"
+	local uid mode
+	uid="$(stat -c '%u' "$path" 2>/dev/null || echo unknown)"
+	mode="$(stat -c '%a' "$path" 2>/dev/null || echo 000)"
+	if [[ "$uid" != "0" ]] || (( (8#$mode & 8#022) != 0 )); then
+		warn "源 $label（$path，uid=$uid mode=$mode）可被非 root 修改；脚本不会以 root 执行该文件，将复制为 root 持有副本后在非特权 UID 下校验，请确认来源可信"
+	fi
+}
+
+# 仅在确认安装副本由 root 持有且不可写后，以指定非特权 UID 执行校验命令（S04）。
+run_as_unprivileged_binary_check() {
+	local user="$1" bin="$2"
+	shift 2
+	validate_trusted_root_executable "$bin"
+	[[ "$user" != "root" ]] || fail "拒绝使用 root 执行二进制校验：$bin"
+	runuser -u "$user" -- "$bin" "$@"
 }
 
 # 发现部署名集合：持久数据目录 ∪ 部署二进制目录 ∪ systemd 具体实例/启用链接（忽略模板本体）。
@@ -348,10 +415,10 @@ cfg = json.load(open(sys.argv[1], encoding="utf-8"))
 for ob in cfg.get("outbounds", []):
     if ob.get("type") == "socks" and ob.get("server") == "127.0.0.1":
         port = ob.get("server_port")
-        if isinstance(port, int) and 1 <= port <= 65535:
+        if isinstance(port, int) and 1 <= port <= 55535:
             print(port)
             raise SystemExit(0)
-raise SystemExit("无法从 TUN 配置解析上游端口")
+raise SystemExit("无法从 TUN 配置解析合法上游端口（1..=55535）")
 PY
 }
 
@@ -410,7 +477,7 @@ install_tun_config_file() {
 		chmod 0640 "$tmp_cfg"
 	fi
 	if [[ -x "$TUN_BIN" ]] && command -v runuser >/dev/null 2>&1 && id -u "$TUN_USER" >/dev/null 2>&1; then
-		runuser -u "$TUN_USER" -- "$TUN_BIN" check -c "$tmp_cfg" || fail "sing-box check 失败：$tmp_cfg"
+		run_as_unprivileged_binary_check "$TUN_USER" "$TUN_BIN" check -c "$tmp_cfg" || fail "sing-box check 失败：$tmp_cfg"
 	fi
 	local backup=""
 	if [[ -f "$TUN_CONFIG" && ! -L "$TUN_CONFIG" ]]; then

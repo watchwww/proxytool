@@ -9,6 +9,7 @@ license.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 chrono.workspace = true
+libc.workspace = true
 md5.workspace = true
 proxytool-protocol = { path = "../protocol" }
 rand.workspace = true

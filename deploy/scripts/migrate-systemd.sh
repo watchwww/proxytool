@@ -414,29 +414,18 @@ find_sing_box() {
 	return 1
 }
 
-verify_sing_box_version() {
-	local bin="$1" out ver
-	out="$("$bin" version 2>&1)" || fail "无法执行 sing-box version（$bin）：$out"
-	ver="$(printf '%s\n' "$out" | sed -n 's/^sing-box version \([0-9][0-9.]*\).*/\1/p' | head -1)"
-	[[ -n "$ver" ]] || fail "无法解析 sing-box 版本：$out"
-	python3 - "$ver" <<'PY' || fail "sing-box 版本过低（需要 >= 1.14.0，当前 $ver）"
-import sys
-cur = tuple(int(x) for x in sys.argv[1].split(".")[:3])
-raise SystemExit(0 if cur >= (1, 14, 0) else 1)
-PY
-}
-
 resolve_binaries() {
 	SERVER_BINARY="${SERVER_BINARY_ARG:-$REPO_ROOT/target/release/proxytool-server}"
 	CLI_BINARY="${CLI_BINARY_ARG:-$REPO_ROOT/target/release/proxytool}"
 	[[ -f "$SERVER_BINARY" && -x "$SERVER_BINARY" && ! -L "$SERVER_BINARY" ]] || fail "proxytool-server 源必须是可执行普通文件（非符号链接）：$SERVER_BINARY"
 	[[ -f "$CLI_BINARY" && -x "$CLI_BINARY" && ! -L "$CLI_BINARY" ]] || fail "proxytool CLI 源必须是可执行普通文件（非符号链接）：$CLI_BINARY"
-	"$SERVER_BINARY" --version >/dev/null || fail "proxytool-server 二进制无法执行 --version，拒绝迁移"
+	warn_if_untrusted_source "$SERVER_BINARY" "proxytool-server"
+	warn_if_untrusted_source "$CLI_BINARY" "proxytool CLI"
 	if ! SING_BOX_SRC="$(find_sing_box)"; then
 		fail "未找到 sing-box，请用 --sing-box 指定路径"
 	fi
 	[[ -f "$SING_BOX_SRC" && -x "$SING_BOX_SRC" && ! -L "$SING_BOX_SRC" ]] || fail "sing-box 源必须是可执行普通文件（非符号链接）：$SING_BOX_SRC"
-	verify_sing_box_version "$SING_BOX_SRC"
+	warn_if_untrusted_source "$SING_BOX_SRC" "sing-box"
 }
 
 # ---------------- 数据一致性辅助 ----------------
@@ -721,7 +710,7 @@ preflight_dry_run() {
 	echo "登录用户：$LOGIN_USER (uid=$LOGIN_UID, gid=$LOGIN_GID, home=$LOGIN_HOME)"
 	echo "新 Server 二进制：$SERVER_BINARY"
 	echo "新 CLI 二进制：$CLI_BINARY"
-	echo "sing-box：$SING_BOX_SRC (version $( ("$SING_BOX_SRC" version 2>&1 | head -1) ))"
+	echo "sing-box：$SING_BOX_SRC（跳过执行源二进制 version，正式迁移时将以非特权 UID 校验安装副本）"
 	echo "旧系统级 10808：server=${OLD_SYS_SERVER_ACTIVE_STATE}/${sys_srv_en} oneshot=${OLD_SYS_PROXY_ACTIVE_STATE}/${OLD_SYS_PROXY_FILE_STATE} pid=${OLD_SYS_SERVER_PID}"
 	echo "旧用户级 11808：server=${OLD_USER_SERVER_ACTIVE_STATE}/${user_srv_en} oneshot=${OLD_USER_PROXY_ACTIVE_STATE}/${OLD_USER_PROXY_FILE_STATE} pid=${OLD_USER_SERVER_PID}"
 	echo "旧 TUN：load=${OLD_TUN_LOAD} active=${OLD_TUN_ACTIVE_STATE} file=${OLD_TUN_FILE_STATE:-none} pid=${OLD_TUN_PID:-0}"
@@ -1131,7 +1120,7 @@ install_new_deployments() {
 		--client-user "$LOGIN_USER" \
 		--no-start || fail "安装 backup 部署失败"
 	NEW_CLI="$ROOT/usr/local/bin/proxytool"
-	[[ -x "$NEW_CLI" ]] || fail "新 CLI 未安装到 $NEW_CLI"
+	validate_trusted_root_executable "$NEW_CLI"
 }
 
 copy_one_deployment_data() {
@@ -1303,7 +1292,7 @@ copy_backup_ssh() {
 	echo "== 准备 backup SSH 目录（clone_key + 受管 config，不复制个人 Host 配置） =="
 	local login_key="${LOGIN_KEY_ARG:-$LOGIN_HOME/.ssh/id_ed25519}"
 	[[ -d "$BACKUP_SSH" && ! -L "$BACKUP_SSH" ]] || fail "backup SSH 目录不存在或非法：$BACKUP_SSH"
-	install -o "$BACKUP_USER" -g "$BACKUP_GROUP" -m 0644 "$LOGIN_HOME/.ssh/known_hosts" "$BACKUP_SSH/known_hosts" ||
+	install -o "$BACKUP_USER" -g "$BACKUP_GROUP" -m 0600 "$LOGIN_HOME/.ssh/known_hosts" "$BACKUP_SSH/known_hosts" ||
 		fail "复制 known_hosts 到 backup 失败"
 	install -o "$BACKUP_USER" -g "$BACKUP_GROUP" -m 0600 "$login_key" "$BACKUP_SSH/clone_key" ||
 		fail "复制 clone_key 到 backup 失败"
@@ -1365,8 +1354,8 @@ start_and_verify_server() {
 	local pid
 	pid="$(system_prop "$unit" MainPID)"
 	[[ "$pid" =~ ^[0-9]+$ && "$pid" != "0" ]] || fail "$unit MainPID 非法：$pid"
-	# 确保 Server Ready 且 RPC 可用
-	env -u PROXYTOOL_RUN_DIR PROXYTOOL_SOCKET="$socket" "$NEW_CLI" --server "$server" status --json >"$WORKDIR/status-initial-$server.json" ||
+	# 确保 Server Ready 且 RPC 可用（以已加入 proxytool-client 的 LOGIN_USER 降权执行，不以 root 跑 CLI）
+	run_new_cli_as_login "$server" status --json >"$WORKDIR/status-initial-$server.json" ||
 		fail "$unit 控制面 RPC 不可用"
 }
 
@@ -1381,14 +1370,13 @@ verify_new_db_matches_backup() {
 }
 
 run_new_cli() {
-	local server="$1"
-	shift
-	env -u PROXYTOOL_RUN_DIR PROXYTOOL_SOCKET="$RUN_ROOT/$server/server.sock" "$NEW_CLI" --server "$server" "$@"
+	run_new_cli_as_login "$@"
 }
 
 run_new_cli_as_login() {
 	local server="$1"
 	shift
+	validate_trusted_root_executable "$NEW_CLI"
 	runuser -u "$LOGIN_USER" -- env -u PROXYTOOL_RUN_DIR -u PROXYTOOL_SOCKET \
 		HOME="$LOGIN_HOME" PROXYTOOL_SOCKET="$RUN_ROOT/$server/server.sock" \
 		"$NEW_CLI" --server "$server" "$@"
@@ -1486,9 +1474,9 @@ verify_client_access() {
 	[[ "$(stat -c '%U:%G %a' "$socket")" == "$user:$CLIENT_GROUP 660" ]] ||
 		fail "$server Socket 权限异常：$(stat -c '%U:%G %a' "$socket")"
 	local runtime_meta
-	runtime_meta="$(stat -c '%a' "$runtime")"
-	(( (8#$runtime_meta & 8#0111) == 8#0111 )) ||
-		fail "$server RuntimeDirectory 不可遍历：$runtime（mode $runtime_meta）"
+	runtime_meta="$(stat -c '%U:%G %a' "$runtime")"
+	[[ "$runtime_meta" == "$user:$CLIENT_GROUP 2750" ]] ||
+		fail "$server RuntimeDirectory 权限异常：$runtime（$runtime_meta，预期 $user:$CLIENT_GROUP 2750）"
 	runuser -u "$LOGIN_USER" -- python3 - "$runtime" "$socket" "$data_dir" "$server" <<'PY' ||
 import os, socket, sys
 runtime, sock_path, data_dir, server = sys.argv[1:]
@@ -1852,6 +1840,18 @@ restore_old_units_and_config() {
 		rb_fail "备份缺少 user-units.tar，无法恢复旧用户单元"
 	else
 		tar --numeric-owner -C "$LOGIN_HOME" -xpf "$backup_user" || rb_fail "恢复旧用户单元失败"
+		# tar 创建缺失的中间目录（如 default.target.wants）会落为 root 属主，导致用户 systemd 后续 disable/enable 被拒绝。
+		local rel cur
+		while IFS= read -r rel; do
+			[[ -n "$rel" ]] || continue
+			cur="$LOGIN_HOME/${rel#./}"
+			while [[ "$cur" != "$LOGIN_HOME" && "$cur" != "/" ]]; do
+				if [[ -e "$cur" || -L "$cur" ]]; then
+					chown -h "$LOGIN_UID:$LOGIN_GID" "$cur" 2>/dev/null || true
+				fi
+				cur="$(dirname "$cur")"
+			done
+		done < <(tar -tf "$backup_user")
 	fi
 
 	# 恢复 /etc/proxytool（旧配置与分流规则）。仅在旧目录确实已备份时才删除替换，
@@ -1918,6 +1918,7 @@ remove_new_deployment_files_and_accounts() {
 		fi
 		rm -rf "$LIBEXEC_ROOT/$server" || rb_fail "删除新部署二进制目录 $LIBEXEC_ROOT/$server 失败"
 		rm -rf "$RUN_ROOT/$server" || rb_fail "删除新部署运行目录 $RUN_ROOT/$server 失败"
+		rm -f "$TMPFILES_DIR/proxytool-$server.conf" || rb_fail "删除 tmpfiles 配置 $TMPFILES_DIR/proxytool-$server.conf 失败"
 	done
 	restore_path_meta "$LIBEXEC_ROOT" "$(state_get libexec_root_meta)"
 	if ! state_bool libexec_root_existed; then

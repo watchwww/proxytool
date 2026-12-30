@@ -165,21 +165,16 @@ pub async fn spawn_proxy(
     let (cfg_path, log_path) = new_config_paths(ctx, proxy_id);
     let cfg_text = serde_json::to_string_pretty(&cfg)?;
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&cfg_path)?;
+        let mut f = proxytool_core::deployment::open_private_file(&cfg_path, true, false)?;
         f.write_all(cfg_text.as_bytes())?;
         f.sync_all()?;
     }
 
-    let log_file = match fs::File::create(&log_path) {
+    let log_file = match proxytool_core::deployment::open_private_file(&log_path, false, true) {
         Ok(f) => f,
         Err(e) => {
             remove_quiet(&cfg_path);
-            return Err(e.into());
+            return Err(e);
         }
     };
     let log_err = match log_file.try_clone() {

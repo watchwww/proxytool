@@ -83,6 +83,7 @@ DATA_DIR="$BASE_DIR/data"
 SERVER_BIN_DIR="$LIBEXEC_ROOT/$SERVER"
 INSTANCE="proxytool-server@$SERVER.service"
 INSTANCE_UNIT_PATH="$SYSTEMD_UNIT_DIR/proxytool-server@$SERVER.service"
+TMPFILES_CONF="$TMPFILES_DIR/proxytool-$SERVER.conf"
 
 names="$(discover_deployments)" || exit 1
 found=0
@@ -123,6 +124,7 @@ trap cleanup EXIT
 UNIT_WAS_ACTIVE=0
 UNIT_WAS_ENABLED=0
 HAD_UNIT=0
+HAD_TMPFILES=0
 BIN_STAGING=""
 BASE_STAGING=""
 TUN_STAGING=""
@@ -144,6 +146,12 @@ server_uninstall_rollback() {
 	fi
 	if [[ -n "$BIN_STAGING" && -e "$BIN_STAGING" ]]; then
 		mv "$BIN_STAGING" "$SERVER_BIN_DIR" >/dev/null 2>&1 || true
+	fi
+	if ((HAD_TMPFILES)); then
+		install -o root -g root -m 0644 "$WORKDIR/old.tmpfiles.conf" "$TMPFILES_CONF" >/dev/null 2>&1 || true
+		if [[ -z "$ROOT" ]] && command -v systemd-tmpfiles >/dev/null 2>&1; then
+			systemd-tmpfiles --create "$TMPFILES_CONF" >/dev/null 2>&1 || true
+		fi
 	fi
 	if ((HAD_UNIT)); then
 		install -o root -g root -m 0644 "$WORKDIR/old.unit" "$INSTANCE_UNIT_PATH" >/dev/null 2>&1 || true
@@ -176,7 +184,7 @@ if ((PURGE)) && tun_config_exists; then
 		chown root:"$TUN_USER" "$TUN_STAGING"
 		chmod 0640 "$TUN_STAGING"
 		if [[ -x "$TUN_BIN" ]] && command -v runuser >/dev/null 2>&1; then
-			runuser -u "$TUN_USER" -- "$TUN_BIN" check -c "$TUN_STAGING" || fail "sing-box check 失败"
+			run_as_unprivileged_binary_check "$TUN_USER" "$TUN_BIN" check -c "$TUN_STAGING" || fail "sing-box check 失败"
 		fi
 	fi
 	if "$SYSTEMCTL" is-active --quiet "$TUN_UNIT_NAME" 2>/dev/null; then
@@ -187,6 +195,10 @@ fi
 if [[ -e "$INSTANCE_UNIT_PATH" || -L "$INSTANCE_UNIT_PATH" ]]; then
 	cp -a "$INSTANCE_UNIT_PATH" "$WORKDIR/old.unit"
 	HAD_UNIT=1
+fi
+if [[ -e "$TMPFILES_CONF" || -L "$TMPFILES_CONF" ]]; then
+	cp -a "$TMPFILES_CONF" "$WORKDIR/old.tmpfiles.conf"
+	HAD_TMPFILES=1
 fi
 if "$SYSTEMCTL" is-active --quiet "$INSTANCE" 2>/dev/null; then
 	UNIT_WAS_ACTIVE=1
@@ -214,6 +226,12 @@ fi
 
 if [[ -e "$INSTANCE_UNIT_PATH" || -L "$INSTANCE_UNIT_PATH" ]]; then
 	rm -f "$INSTANCE_UNIT_PATH"
+fi
+if [[ -e "$TMPFILES_CONF" || -L "$TMPFILES_CONF" ]]; then
+	rm -f "$TMPFILES_CONF"
+fi
+if [[ -d "$RUN_ROOT/$SERVER" ]]; then
+	rm -rf "$RUN_ROOT/$SERVER"
 fi
 if [[ -d "$SERVER_BIN_DIR" ]]; then
 	BIN_STAGING="$LIBEXEC_ROOT/.uninstall-$SERVER-$$"

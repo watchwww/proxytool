@@ -27,18 +27,27 @@ AmbientCapabilities=
 
 StateDirectory=proxytool/%i
 StateDirectoryMode=0700
-RuntimeDirectory=proxytool/%i
-RuntimeDirectoryMode=0755
+# /run/proxytool/%i 由 /etc/tmpfiles.d/proxytool-%i.conf 创建为 2750 proxytool-%i:proxytool-client（setgid 自动继承 socket 属组）。
 WorkingDirectory=/var/lib/proxytool/%i
 
+UMask=0077
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
+PrivateDevices=true
+ProtectHostname=true
+ProtectClock=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
 ProtectKernelLogs=true
 RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+SystemCallArchitectures=native
+# sing-box 启动初始化网络（initialize network）需创建 netlink socket，因此必须允许 AF_NETLINK。
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 Restart=on-failure
 RestartSec=5s

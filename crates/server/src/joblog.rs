@@ -26,12 +26,8 @@ where
 }
 
 /// 固定名 + truncate：每次 job 清空重写，保证 client 从 0 增量只读到本次内容
-fn open_log_file(path: &std::path::PathBuf) -> Option<Arc<std::sync::Mutex<std::fs::File>>> {
-    std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(path)
+fn open_log_file(path: &std::path::Path) -> Option<Arc<std::sync::Mutex<std::fs::File>>> {
+    proxytool_core::deployment::open_private_file(path, false, true)
         .ok()
         .map(|f| Arc::new(std::sync::Mutex::new(f)))
 }

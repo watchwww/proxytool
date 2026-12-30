@@ -45,9 +45,22 @@ usage() {
 USAGE
 }
 
+SERVER_BIN_STAGE=""
+SING_BOX_STAGE=""
+CLI_STAGE=""
+
 cleanup() {
 	local rc=$?
 	trap - EXIT
+	if [[ -n "${SERVER_BIN_STAGE:-}" && -e "$SERVER_BIN_STAGE" ]]; then
+		rm -f "$SERVER_BIN_STAGE"
+	fi
+	if [[ -n "${SING_BOX_STAGE:-}" && -e "$SING_BOX_STAGE" ]]; then
+		rm -f "$SING_BOX_STAGE"
+	fi
+	if [[ -n "${CLI_STAGE:-}" && -e "$CLI_STAGE" ]]; then
+		rm -f "$CLI_STAGE"
+	fi
 	if ((rc != 0 && ROLLBACK_ARMED)); then
 		return_rollback
 	fi
@@ -110,6 +123,7 @@ if [[ -n "$CLI_BINARY" ]]; then
 fi
 if [[ -n "$CLIENT_USER" ]]; then
 	id -u "$CLIENT_USER" >/dev/null 2>&1 || fail "--client-user 指定的用户不存在：$CLIENT_USER"
+	[[ "$CLIENT_USER" != proxytool-* ]] || fail "--client-user 不允许指定 proxytool-* 服务专用用户：$CLIENT_USER"
 fi
 
 find_sing_box() {
@@ -156,13 +170,16 @@ while IFS= read -r name; do
 		exit 1
 	fi
 done <<<"$existing_names"
-if tun_config_exists; then
+if [[ "${PROXYTOOL_SKIP_TUN_SYNC:-0}" != "1" ]] && tun_config_exists; then
 	validate_config_dir
 	validate_root_file "$TUN_EXCLUDE_FILE"
 	collect_exclude_uids 0 >/dev/null || exit 1
 fi
 
 if ((DRY_RUN)); then
+	if id -u "$USER_NAME" >/dev/null 2>&1; then
+		ensure_server_not_in_client_group "$USER_NAME"
+	fi
 	echo "== dry-run：安装 proxytool Server =="
 	echo "部署名：$SERVER"
 	echo "服务用户：$USER_NAME（$([[ -n "$(id -u "$USER_NAME" 2>/dev/null || true)" ]] && echo 已存在 || echo 将创建)）"
@@ -170,6 +187,7 @@ if ((DRY_RUN)); then
 	echo "sing-box：$SING_BOX_SRC -> $SING_BOX_DST"
 	[[ -n "$CLI_BINARY" ]] && echo "CLI：$CLI_BINARY -> $ROOT/usr/local/bin/proxytool"
 	echo "数据目录：$DATA_DIR（$USER_NAME:$GROUP_NAME 0700，SQLite 单一业务配置真源）"
+	echo "运行目录：$RUN_ROOT/$SERVER（$USER_NAME:$CLIENT_GROUP 2750，tmpfiles.d：$TMPFILES_DIR/proxytool-$SERVER.conf）"
 	echo "Socket：$RUN_ROOT/$SERVER/server.sock（$USER_NAME:$CLIENT_GROUP 0660）"
 	echo "单元：$UNIT_INSTANCE（Type=notify）"
 	echo "开机自启：$([[ $ENABLE -eq 1 ]] && echo 是 || echo 否)"
@@ -185,14 +203,16 @@ if ((DRY_RUN)); then
 	else
 		echo "TUN 未安装：跳过 TUN 配置同步"
 	fi
-	echo "静态检查：$("$SERVER_BINARY" --version 2>/dev/null || echo '失败：二进制无法执行 --version')"
+	echo "静态检查：跳过直接执行源二进制 --version（正式安装后将以 $USER_NAME 校验 root 持有副本）"
 	echo "（dry-run 不修改任何系统状态）"
 	exit 0
 fi
 
 require_root "$@"
 require_cmd python3 install getcap id getent useradd groupadd usermod runuser "$SYSTEMCTL"
-"$SERVER_BINARY" --version >/dev/null || fail "proxytool-server 二进制无法执行 --version，拒绝安装"
+warn_if_untrusted_source "$SERVER_BINARY" "proxytool-server"
+warn_if_untrusted_source "$SING_BOX_SRC" "sing-box"
+[[ -n "$CLI_BINARY" ]] && warn_if_untrusted_source "$CLI_BINARY" "proxytool CLI"
 
 WORKDIR="$(mktemp -d)"
 chmod 0700 "$WORKDIR"
@@ -200,18 +220,29 @@ trap cleanup EXIT
 CREATED_USER=0
 CREATED_BASE=0
 CREATED_BIN_DIR=0
+CREATED_RUN_DIR=0
+TMPFILES_EXISTED=0
 UNIT_EXISTED=0
 SERVER_BIN_EXISTED=0
 SING_BOX_EXISTED=0
 CLI_EXISTED=0
 UNIT_TEMPLATE_EXISTED=0
 SING_BOX_WAS_DIFF=0
+TMPFILES_CONF="$TMPFILES_DIR/proxytool-$SERVER.conf"
 
 return_rollback() {
 	set +e
 	echo "安装失败，开始回滚 $UNIT_INSTANCE ..." >&2
 	"$SYSTEMCTL" stop "$UNIT_INSTANCE" >/dev/null 2>&1 || true
 	"$SYSTEMCTL" disable "$UNIT_INSTANCE" >/dev/null 2>&1 || true
+	if ((TMPFILES_EXISTED)); then
+		install -o root -g root -m 0644 "$WORKDIR/old.tmpfiles.conf" "$TMPFILES_CONF"
+	else
+		rm -f "$TMPFILES_CONF"
+	fi
+	if ((CREATED_RUN_DIR)); then
+		rm -rf "$RUN_ROOT/$SERVER"
+	fi
 	if ((UNIT_EXISTED)); then
 		install -o root -g root -m 0644 "$WORKDIR/old.server.unit" "$SYSTEMD_UNIT_DIR/proxytool-server@$SERVER.service"
 	else
@@ -268,6 +299,7 @@ else
 	fi
 fi
 ensure_client_group
+ensure_server_not_in_client_group "$USER_NAME"
 if [[ -n "$CLIENT_USER" ]]; then
 	if ! id -nG "$CLIENT_USER" | tr ' ' '\n' | grep -qx "$CLIENT_GROUP"; then
 		usermod -aG "$CLIENT_GROUP" "$CLIENT_USER" || fail "将 $CLIENT_USER 加入 $CLIENT_GROUP 失败"
@@ -301,6 +333,13 @@ fi
 if [[ ! -e "$SERVER_BIN_DIR" ]]; then
 	CREATED_BIN_DIR=1
 fi
+if [[ -e "$TMPFILES_CONF" || -L "$TMPFILES_CONF" ]]; then
+	cp -a "$TMPFILES_CONF" "$WORKDIR/old.tmpfiles.conf"
+	TMPFILES_EXISTED=1
+fi
+if [[ ! -e "$RUN_ROOT/$SERVER" ]]; then
+	CREATED_RUN_DIR=1
+fi
 ROLLBACK_ARMED=1
 
 echo "== 创建数据与凭据目录 =="
@@ -312,26 +351,50 @@ install -d -o "$USER_NAME" -g "$GROUP_NAME" -m 0700 "$BASE_DIR"
 install -d -o "$USER_NAME" -g "$GROUP_NAME" -m 0700 "$SSH_DIR"
 install -d -o "$USER_NAME" -g "$GROUP_NAME" -m 0700 "$DATA_DIR"
 
-echo "== 安装二进制 =="
+echo "== 安装二进制（先写入 root 只写副本，再以 $USER_NAME 校验） =="
 install -d -o root -g root -m 0755 "$LIBEXEC_ROOT"
 install -d -o root -g root -m 0755 "$SERVER_BIN_DIR"
-install -o root -g root -m 0755 "$SERVER_BINARY" "$WORKDIR/proxytool-server.new"
-check_no_file_caps "$WORKDIR/proxytool-server.new"
-mv -f "$WORKDIR/proxytool-server.new" "$SERVER_BIN"
-install -o root -g root -m 0755 "$SING_BOX_SRC" "$WORKDIR/sing-box.new"
-check_no_file_caps "$WORKDIR/sing-box.new"
-mv -f "$WORKDIR/sing-box.new" "$SING_BOX_DST"
+SERVER_BIN_STAGE="$SERVER_BIN_DIR/.proxytool-server.new.$$"
+install -o root -g root -m 0755 "$SERVER_BINARY" "$SERVER_BIN_STAGE"
+check_no_file_caps "$SERVER_BIN_STAGE"
+run_as_unprivileged_binary_check "$USER_NAME" "$SERVER_BIN_STAGE" --version >/dev/null || fail "proxytool-server 安装副本无法以 $USER_NAME 执行 --version"
+mv -f "$SERVER_BIN_STAGE" "$SERVER_BIN"
+SERVER_BIN_STAGE=""
+
+SING_BOX_STAGE="$SERVER_BIN_DIR/.sing-box.new.$$"
+install -o root -g root -m 0755 "$SING_BOX_SRC" "$SING_BOX_STAGE"
+check_no_file_caps "$SING_BOX_STAGE"
+sb_ver="$(run_as_unprivileged_binary_check "$USER_NAME" "$SING_BOX_STAGE" version 2>&1 | head -1)" || fail "sing-box 安装副本无法以 $USER_NAME 执行 version"
+mv -f "$SING_BOX_STAGE" "$SING_BOX_DST"
+SING_BOX_STAGE=""
+
 if [[ -n "$CLI_BINARY" ]]; then
 	install -d -o root -g root -m 0755 "$ROOT/usr/local/bin"
-	install -o root -g root -m 0755 "$CLI_BINARY" "$WORKDIR/proxytool.cli.new"
-	check_no_file_caps "$WORKDIR/proxytool.cli.new"
-	mv -f "$WORKDIR/proxytool.cli.new" "$ROOT/usr/local/bin/proxytool"
+	CLI_STAGE="$ROOT/usr/local/bin/.proxytool.new.$$"
+	install -o root -g root -m 0755 "$CLI_BINARY" "$CLI_STAGE"
+	check_no_file_caps "$CLI_STAGE"
+	run_as_unprivileged_binary_check "$USER_NAME" "$CLI_STAGE" --version >/dev/null || fail "proxytool CLI 安装副本无法以 $USER_NAME 执行 --version"
+	mv -f "$CLI_STAGE" "$ROOT/usr/local/bin/proxytool"
+	CLI_STAGE=""
 fi
-echo "sing-box：$("$SING_BOX_DST" version 2>&1 | head -1)"
+echo "sing-box：$sb_ver"
 
-echo "== 安装 unit 模板 =="
+echo "== 安装 unit 模板与 tmpfiles.d 运行目录 =="
 install -d -o root -g root -m 0755 "$SYSTEMD_UNIT_DIR"
 install -o root -g root -m 0644 "$SERVER_UNIT_SRC" "$SERVER_UNIT_TEMPLATE"
+install -d -o root -g root -m 0755 "$TMPFILES_DIR"
+cat >"$WORKDIR/proxytool-$SERVER.conf" <<EOF
+d /run/proxytool 0755 root root -
+d /run/proxytool/$SERVER 2750 $USER_NAME $CLIENT_GROUP -
+EOF
+install -o root -g root -m 0644 "$WORKDIR/proxytool-$SERVER.conf" "$TMPFILES_CONF"
+install -d -o root -g root -m 0755 "$RUN_ROOT"
+install -d -o "$USER_NAME" -g "$CLIENT_GROUP" -m 2750 "$RUN_ROOT/$SERVER"
+chown "$USER_NAME:$CLIENT_GROUP" "$RUN_ROOT/$SERVER"
+chmod 2750 "$RUN_ROOT/$SERVER"
+if [[ -z "$ROOT" ]] && command -v systemd-tmpfiles >/dev/null 2>&1; then
+	systemd-tmpfiles --create "$TMPFILES_CONF" || fail "systemd-tmpfiles 创建运行目录失败：$TMPFILES_CONF"
+fi
 "$SYSTEMCTL" daemon-reload
 
 # 先同步 TUN 豁免 UID，再启动新 Server，避免其流量在 TUN 中回环。
@@ -347,6 +410,7 @@ if ((NO_START)); then
 部署：$SERVER
 单元：$UNIT_INSTANCE（未 enable/未启动）
 数据：$DATA_DIR（SQLite 单一业务配置真源）
+运行目录：$RUN_ROOT/$SERVER（$USER_NAME:$CLIENT_GROUP 2750，tmpfiles.d：$TMPFILES_CONF）
 二进制：$SERVER_BIN
 sing-box：$SING_BOX_DST
 INFO_EOF
@@ -373,8 +437,8 @@ done
 echo "== 验证 Socket 权限与数据隔离 =="
 sock_meta="$(stat -c '%U:%G %a' "$SOCKET_PATH")"
 [[ "$sock_meta" == "$USER_NAME:$CLIENT_GROUP 660" ]] || fail "Socket 权限异常：$sock_meta（预期 $USER_NAME:$CLIENT_GROUP 660）"
-runtime_meta="$(stat -c '%a' "$RUN_ROOT/$SERVER")"
-(( (8#$runtime_meta & 8#0111) == 8#0111 )) || fail "RuntimeDirectory 不可遍历：$RUN_ROOT/$SERVER（mode $runtime_meta）"
+runtime_meta="$(stat -c '%U:%G %a' "$RUN_ROOT/$SERVER")"
+[[ "$runtime_meta" == "$USER_NAME:$CLIENT_GROUP 2750" ]] || fail "RuntimeDirectory 权限异常：$RUN_ROOT/$SERVER（$runtime_meta，预期 $USER_NAME:$CLIENT_GROUP 2750）"
 
 verify_user="$CLIENT_USER"
 if [[ -z "$verify_user" ]]; then
@@ -402,6 +466,36 @@ PY
 else
 	warn "$CLIENT_GROUP 暂无成员，未执行成员访问验证；可用 --client-user <user> 指定并验证"
 fi
+
+# 跨部署隔离验证：确保当前 Server UID 无法读取其他已安装部署的数据目录或连接其 Socket。
+all_deployments="$(discover_deployments "$SERVER" || true)"
+while IFS= read -r other; do
+	[[ -n "$other" ]] || continue
+	other_data="$STATE_ROOT/$other/data"
+	other_sock="$RUN_ROOT/$other/server.sock"
+	runuser -u "$USER_NAME" -- python3 - "$other_data" "$other_sock" "$SERVER" "$other" <<'PY' || fail "跨部署隔离验证失败：$USER_NAME 不应访问 $other 的数据或 Socket"
+import os, socket, sys
+data_dir, sock_path, cur, other = sys.argv[1:]
+if os.path.exists(data_dir):
+    try:
+        os.listdir(data_dir)
+    except PermissionError:
+        pass
+    else:
+        raise SystemExit(f"{cur}: 不应能读取部署 {other} 的数据目录 {data_dir}")
+if os.path.exists(sock_path):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.connect(sock_path)
+    except PermissionError:
+        pass
+    else:
+        raise SystemExit(f"{cur}: 不应能连接部署 {other} 的 Socket {sock_path}")
+    finally:
+        s.close()
+PY
+	echo "跨部署隔离：$USER_NAME 无法访问部署 $other 的数据目录/Socket"
+done <<<"$all_deployments"
 
 ROLLBACK_ARMED=0
 cat <<INFO_EOF

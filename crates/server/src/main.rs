@@ -14,7 +14,7 @@ mod watch;
 
 use std::fs;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -22,9 +22,13 @@ use std::sync::atomic::Ordering;
 use anyhow::{Result, anyhow, bail};
 use tokio::net::{UnixListener, UnixStream};
 
-use proxytool_core::deployment::{Paths, current_deployment};
+use proxytool_core::deployment::{
+    Paths, current_deployment, ensure_private_dir, open_private_file,
+};
 
 use crate::ctx::Ctx;
+
+const CLIENT_GROUP: &str = "proxytool-client";
 
 /// 部署所有权锁：同一部署同一时刻只允许一个 Server 运行；进程退出自动释放。
 struct DeploymentLock {
@@ -32,15 +36,9 @@ struct DeploymentLock {
 }
 
 fn acquire_deployment_lock(paths: &Paths) -> Result<DeploymentLock> {
-    fs::create_dir_all(&paths.data_dir)?;
+    ensure_private_dir(&paths.data_dir)?;
     let path = paths.data_dir.join("server.lock");
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(&path)?;
+    let mut file = open_private_file(&path, false, false)?;
     // SAFETY: fd 来自有效 File，flock 不涉及内存安全。
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc != 0 {
@@ -61,37 +59,218 @@ fn acquire_deployment_lock(paths: &Paths) -> Result<DeploymentLock> {
     Ok(DeploymentLock { _file: file })
 }
 
-fn group_gid(name: &str) -> Option<u32> {
-    let text = fs::read_to_string("/etc/group").ok()?;
-    text.lines().find_map(|line| {
-        let mut it = line.split(':');
-        let group_name = it.next()?;
-        let _passwd = it.next()?;
-        let gid = it.next()?;
-        (group_name == name)
-            .then(|| gid.parse::<u32>().ok())
-            .flatten()
-    })
+struct GroupInfo {
+    gid: u32,
+    members: Vec<String>,
+}
+
+fn lookup_group(name: &str) -> Option<GroupInfo> {
+    use std::ffi::{CStr, CString};
+    let cname = CString::new(name).ok()?;
+    let mut buf = vec![0i8; 4096];
+    let mut grp: libc::group = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::group = std::ptr::null_mut();
+    loop {
+        let rc = unsafe {
+            libc::getgrnam_r(
+                cname.as_ptr(),
+                &mut grp,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE {
+            if buf.len() >= 1024 * 1024 {
+                return None;
+            }
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        let mut members = Vec::new();
+        if !grp.gr_mem.is_null() {
+            let mut idx = 0usize;
+            loop {
+                // SAFETY: POSIX getgrnam_r 返回以 NULL 结尾的字符串指针数组，数据位于 buf 内。
+                let ptr = unsafe { *grp.gr_mem.add(idx) };
+                if ptr.is_null() {
+                    break;
+                }
+                let s = unsafe { CStr::from_ptr(ptr) }
+                    .to_string_lossy()
+                    .into_owned();
+                members.push(s);
+                idx += 1;
+            }
+        }
+        return Some(GroupInfo {
+            gid: grp.gr_gid,
+            members,
+        });
+    }
+}
+
+fn lookup_username(uid: u32) -> Option<String> {
+    use std::ffi::CStr;
+    let mut buf = vec![0i8; 4096];
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    loop {
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut pwd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE {
+            if buf.len() >= 1024 * 1024 {
+                return None;
+            }
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || result.is_null() || pwd.pw_name.is_null() {
+            return None;
+        }
+        // SAFETY: getpwuid_r 成功后 pw_name 指向 buf 中的 NUL 结尾 C 字符串。
+        return Some(
+            unsafe { CStr::from_ptr(pwd.pw_name) }
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+}
+
+fn current_supplementary_gids() -> Result<Vec<u32>> {
+    // SAFETY: 传入 0 查询当前补充组数量。
+    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if count < 0 {
+        return Err(anyhow!(
+            "读取进程补充组失败：{}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut gids = vec![0 as libc::gid_t; count as usize];
+    if count > 0 {
+        let got = unsafe { libc::getgroups(count, gids.as_mut_ptr()) };
+        if got < 0 {
+            return Err(anyhow!(
+                "读取进程补充组失败：{}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        gids.truncate(got as usize);
+    }
+    Ok(gids)
+}
+
+/// 纯函数校验：确保 Server 进程主组、有效组、补充组与组成员列表均不包含禁止访问组。
+fn check_group_isolation(
+    group_name: &str,
+    target_gid: u32,
+    members: &[String],
+    gid: u32,
+    egid: u32,
+    supp_gids: &[u32],
+    usernames: &[String],
+) -> Result<()> {
+    if gid == target_gid || egid == target_gid || supp_gids.contains(&target_gid) {
+        bail!("安全边界冲突：Server 进程不得属于控制面访问组 {group_name}（gid={target_gid}）");
+    }
+    if let Some(u) = usernames
+        .iter()
+        .find(|u| members.iter().any(|m| m == u.as_str()))
+    {
+        bail!(
+            "安全边界冲突：Server 用户 {u} 不得加入控制面访问组 {group_name}（请将其移出该组后重试）"
+        );
+    }
+    Ok(())
+}
+
+fn socket_group_from_env() -> Option<String> {
+    std::env::var_os("PROXYTOOL_SOCKET_GROUP")
+        .map(|v| v.to_string_lossy().trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 启动期校验 Server 与控制面访问组隔离：防止部署后账户变更破坏边界（S03）。
+fn ensure_server_group_isolation() -> Result<()> {
+    let uid = unsafe { libc::getuid() };
+    let euid = unsafe { libc::geteuid() };
+    let gid = unsafe { libc::getgid() };
+    let egid = unsafe { libc::getegid() };
+    let supp = current_supplementary_gids()?;
+    let mut usernames = Vec::new();
+    for id in [uid, euid] {
+        if let Some(name) = lookup_username(id)
+            && !usernames.contains(&name)
+        {
+            usernames.push(name);
+        }
+    }
+    let mut forbidden = Vec::new();
+    if let Some(g) = socket_group_from_env() {
+        forbidden.push(g);
+    }
+    if usernames.iter().any(|u| u.starts_with("proxytool-"))
+        && !forbidden.iter().any(|g| g == CLIENT_GROUP)
+    {
+        forbidden.push(CLIENT_GROUP.to_string());
+    }
+    for group_name in forbidden {
+        if let Some(info) = lookup_group(&group_name) {
+            check_group_isolation(
+                &group_name,
+                info.gid,
+                &info.members,
+                gid,
+                egid,
+                &supp,
+                &usernames,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn apply_socket_permissions(path: &Path) -> Result<()> {
-    let Some(group) = std::env::var_os("PROXYTOOL_SOCKET_GROUP") else {
+    use std::os::unix::fs::MetadataExt;
+    let Some(group) = socket_group_from_env() else {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         return Ok(());
     };
-    let group = group.to_string_lossy();
-    let group = group.trim();
-    if group.is_empty() {
-        return Ok(());
+    let info = lookup_group(&group).ok_or_else(|| anyhow!("找不到 socket 访问组：{group}"))?;
+    let meta = fs::symlink_metadata(path)?;
+    // 系统级部署通过 tmpfiles.d 将 socket 父目录设为 setgid 2750 <user>:<group>，
+    // 内核创建 socket 时自动继承属组，避免无特权 Server 调用跨组 chown 触发 EPERM。
+    if meta.gid() != info.gid
+        && let Err(e) = std::os::unix::fs::chown(path, None, Some(info.gid))
+    {
+        bail!(
+            "设置 socket {} 属组为 {group}（gid={}）失败（当前 gid={}）：{e}；请通过 tmpfiles.d 将父目录设为 2750 并归属 {group}",
+            path.display(),
+            info.gid,
+            meta.gid()
+        );
     }
-    let gid = group_gid(group).ok_or_else(|| anyhow!("找不到 socket 访问组：{group}"))?;
-    std::os::unix::fs::chown(path, None, Some(gid))?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o660))?;
     Ok(())
 }
 
 async fn bind_socket(path: &Path) -> Result<UnixListener> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        if socket_group_from_env().is_none() && !parent.exists() {
+            ensure_private_dir(parent)?;
+        } else {
+            fs::create_dir_all(parent)?;
+        }
     }
     if path.exists() {
         if UnixStream::connect(path).await.is_ok() {
@@ -99,6 +278,7 @@ async fn bind_socket(path: &Path) -> Result<UnixListener> {
         }
         fs::remove_file(path)?;
     }
+    // 依赖进程入口 umask(0077) 确保 bind 创建瞬间仅属主可访问；再按需切组放宽至 0660 或显式收紧为 0600。
     let listener = UnixListener::bind(path)?;
     if let Err(e) = apply_socket_permissions(path) {
         let _ = fs::remove_file(path);
@@ -252,6 +432,7 @@ async fn shutdown(ctx: &Arc<Ctx>, socket: &Path) {
 }
 
 async fn run_server() -> Result<()> {
+    ensure_server_group_isolation()?;
     let deployment = current_deployment()?;
     let paths = Paths::from_env(&deployment)?;
     let _lock = acquire_deployment_lock(&paths)?;
@@ -308,8 +489,12 @@ async fn run_server() -> Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // 必须在创建多线程运行时与打开任何文件前设置进程级安全 umask（S01/S02）
+    // SAFETY: main 启动阶段单线程执行，umask 无内存安全风险。
+    unsafe {
+        libc::umask(0o077);
+    }
     if std::env::args().nth(1).as_deref() == Some("--version") {
         println!("proxytool-server {}", env!("CARGO_PKG_VERSION"));
         return;
@@ -320,7 +505,17 @@ async fn main() {
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
-    if let Err(e) = run_server().await {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("proxytool-server 初始化运行时失败：{e}");
+            std::process::exit(1);
+        }
+    };
+    if let Err(e) = rt.block_on(run_server()) {
         eprintln!("proxytool-server 启动失败：{e:#}");
         std::process::exit(1);
     }
@@ -397,10 +592,58 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, "stale").unwrap();
         let listener = bind_socket(&path).await.unwrap();
+        if socket_group_from_env().is_none() {
+            assert_eq!(
+                fs::symlink_metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         let err = bind_socket(&path).await.unwrap_err().to_string();
         assert!(err.contains("已被其他进程占用"));
         drop(listener);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn group_isolation_rejects_primary_effective_supplementary_and_member() {
+        let members = vec!["proxytool-main".to_string()];
+        let clean_users = vec!["proxytool-backup".to_string()];
+        assert!(
+            check_group_isolation(
+                "proxytool-client",
+                900,
+                &members,
+                500,
+                500,
+                &[501],
+                &clean_users
+            )
+            .is_ok()
+        );
+        assert!(
+            check_group_isolation("proxytool-client", 900, &[], 900, 500, &[], &clean_users)
+                .is_err()
+        );
+        assert!(
+            check_group_isolation("proxytool-client", 900, &[], 500, 900, &[], &clean_users)
+                .is_err()
+        );
+        assert!(
+            check_group_isolation("proxytool-client", 900, &[], 500, 500, &[900], &clean_users)
+                .is_err()
+        );
+        assert!(
+            check_group_isolation(
+                "proxytool-client",
+                900,
+                &members,
+                500,
+                500,
+                &[],
+                &["proxytool-main".to_string()]
+            )
+            .is_err()
+        );
     }
 }

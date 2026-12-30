@@ -122,9 +122,12 @@ impl Ctx {
     }
 
     pub fn open_with_git_hosts(paths: Paths, allowed_git_hosts: Vec<String>) -> Result<Arc<Self>> {
-        std::fs::create_dir_all(&paths.data_dir)?;
-        std::fs::create_dir_all(paths.logs_dir())?;
-        std::fs::create_dir_all(paths.singbox_dir())?;
+        proxytool_core::deployment::ensure_private_dir(&paths.data_dir)?;
+        proxytool_core::deployment::ensure_private_dir(&paths.logs_dir())?;
+        proxytool_core::deployment::ensure_private_dir(&paths.singbox_dir())?;
+        proxytool_core::deployment::tighten_private_tree(&paths.logs_dir())?;
+        proxytool_core::deployment::tighten_private_tree(&paths.singbox_dir())?;
+        proxytool_core::deployment::tighten_private_tree(&paths.data_dir.join("git-cache"))?;
         let conn = store::open_db_at(&paths.db_path())?;
         let state = store::load_state_from_conn(&conn)?;
         validate_settings(&state.settings)

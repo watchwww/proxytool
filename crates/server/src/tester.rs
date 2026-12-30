@@ -602,13 +602,23 @@ where
     let reserved_port = pick_free_port()?;
     let port = reserved_port.0;
     let cfg = generate_probe_config(node, port).ok()?;
-    std::fs::create_dir_all(work_dir).ok()?;
+    proxytool_core::deployment::ensure_private_dir(work_dir).ok()?;
     let seq = PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let cfg_path = work_dir.join(format!("probe-{}-{seq}-{port}.json", std::process::id()));
     let log_path = cfg_path.with_extension("log");
     let config_text = serde_json::to_string_pretty(&cfg).ok()?;
-    std::fs::write(&cfg_path, config_text).ok()?;
-    let Ok(log_file) = std::fs::File::create(&log_path) else {
+    {
+        use std::io::Write;
+        let Ok(mut f) = proxytool_core::deployment::open_private_file(&cfg_path, true, false)
+        else {
+            return None;
+        };
+        if f.write_all(config_text.as_bytes()).is_err() {
+            let _ = std::fs::remove_file(&cfg_path);
+            return None;
+        }
+    }
+    let Ok(log_file) = proxytool_core::deployment::open_private_file(&log_path, true, false) else {
         let _ = std::fs::remove_file(&cfg_path);
         return None;
     };

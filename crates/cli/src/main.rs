@@ -689,6 +689,36 @@ async fn handle_list(client: &Client, sort: String, alive_only: bool, json: bool
     Ok(())
 }
 
+fn write_private_file(path: &std::path::Path, content: &[u8]) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        bail!("导出目标不是普通文件：{}", path.display());
+    }
+    let mode = meta.mode() & 0o7777;
+    if mode & 0o077 != 0 {
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            bail!(
+                "导出目标 {} 权限过宽（{:04o}）且属主非当前进程，拒绝写入",
+                path.display(),
+                mode
+            );
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(content)?;
+    file.sync_all()?;
+    Ok(())
+}
+
 async fn handle_export(
     client: &Client,
     format: String,
@@ -710,8 +740,8 @@ async fn handle_export(
         other => bail!("不支持的导出格式 {other:?}（仅支持 uri/json）"),
     };
     if let Some(p) = output {
-        std::fs::write(&p, out)?;
-        println!("已导出到 {p}");
+        write_private_file(std::path::Path::new(&p), out.as_bytes())?;
+        println!("已导出到 {p}（权限 0600）");
     } else {
         println!("{out}");
     }
@@ -928,10 +958,24 @@ async fn run(cli: Cli) -> Result<()> {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // 必须在创建运行时及打开任何导出文件前设置进程级安全 umask（S02）
+    // SAFETY: main 启动阶段单线程执行，umask 无内存安全风险。
+    unsafe {
+        libc::umask(0o077);
+    }
     let cli = Cli::parse();
-    if let Err(e) = crate::run(cli).await {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("错误：初始化运行时失败：{e}");
+            std::process::exit(1);
+        }
+    };
+    if let Err(e) = rt.block_on(crate::run(cli)) {
         eprintln!("错误：{e:#}");
         std::process::exit(1);
     }
@@ -1153,5 +1197,37 @@ mod tests {
             }
             _ => panic!("解析到错误子命令"),
         }
+    }
+
+    #[test]
+    fn write_private_file_tightens_existing_and_rejects_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "proxytool-cli-priv-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("export.uri");
+        std::fs::write(&target, "old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private_file(&target, b"vless://secret").unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&target)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "vless://secret");
+
+        let link = dir.join("export-link.uri");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(write_private_file(&link, b"bad").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

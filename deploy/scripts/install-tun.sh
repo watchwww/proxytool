@@ -67,9 +67,9 @@ find_sing_box() {
 	return 1
 }
 
-verify_sing_box_version() {
-	local bin="$1" out ver
-	out="$("$bin" version 2>&1)" || fail "无法执行 sing-box version：$out"
+verify_sing_box_version_as() {
+	local user="$1" bin="$2" out ver
+	out="$(run_as_unprivileged_binary_check "$user" "$bin" version 2>&1)" || fail "无法以 $user 执行 sing-box version（$bin）：$out"
 	ver="$(printf '%s\n' "$out" | sed -n 's/^sing-box version \([0-9][0-9.]*\).*/\1/p' | head -1)"
 	[[ -n "$ver" ]] || fail "无法解析 sing-box 版本：$out"
 	python3 - "$ver" <<'PY' || fail "sing-box 版本过低（需要 >= 1.14.0，当前 $ver）"
@@ -77,12 +77,21 @@ import sys
 cur = tuple(int(x) for x in sys.argv[1].split(".")[:3])
 raise SystemExit(0 if cur >= (1, 14, 0) else 1)
 PY
-	echo "sing-box 版本：$ver" >&2
+	echo "sing-box 版本：$ver（已由 $user 校验安装副本）" >&2
 }
+
+TUN_BIN_STAGE=""
+WAIT_READY_STAGE=""
 
 cleanup() {
 	local rc=$?
 	trap - EXIT
+	if [[ -n "${TUN_BIN_STAGE:-}" && -e "$TUN_BIN_STAGE" ]]; then
+		rm -f "$TUN_BIN_STAGE"
+	fi
+	if [[ -n "${WAIT_READY_STAGE:-}" && -e "$WAIT_READY_STAGE" ]]; then
+		rm -f "$WAIT_READY_STAGE"
+	fi
 	if ((rc != 0 && ROLLBACK_ARMED)); then
 		TUN_ROLLBACK
 	fi
@@ -191,10 +200,8 @@ if ((DRY_RUN)); then
 	cat "$WORKDIR/tun.json"
 	echo "发现部署：${names//$'\n'/ }" >&2
 	echo "exclude_uid：$uids" >&2
-	if sb="$(find_sing_box)"; then
-		verify_sing_box_version "$sb"
-		"$sb" check -c "$WORKDIR/tun.json" || fail "sing-box 配置检查失败"
-		echo "sing-box check 通过（$sb）" >&2
+	if find_sing_box >/dev/null; then
+		echo "sing-box：跳过直接执行源二进制 version/check（正式安装后将以 $TUN_USER 校验 root 持有副本）" >&2
 	else
 		warn "未找到 sing-box，跳过 version/check"
 	fi
@@ -202,11 +209,13 @@ if ((DRY_RUN)); then
 fi
 
 require_root "$@"
-require_cmd python3 install getcap id getent useradd groupadd usermod runuser journalctl "$SYSTEMCTL"
+require_cmd python3 install getcap id getent useradd groupadd usermod runuser setpriv journalctl "$SYSTEMCTL"
+[[ -x /usr/bin/setpriv ]] || fail "缺少 /usr/bin/setpriv（TUN 启动前用于剥离 wait-proxy-ready 的 CAP_NET_ADMIN）"
 if ! SING_BOX_SRC="$(find_sing_box)"; then
 	fail "未找到 sing-box，请用 --sing-box 指定路径"
 fi
 [[ -f "$SING_BOX_SRC" && -x "$SING_BOX_SRC" && ! -L "$SING_BOX_SRC" ]] || fail "sing-box 必须是可执行普通文件（非符号链接）：$SING_BOX_SRC"
+warn_if_untrusted_source "$SING_BOX_SRC" "sing-box"
 
 WORKDIR="$(mktemp -d)"
 chmod 0700 "$WORKDIR"
@@ -305,15 +314,20 @@ if ! id -u "$TUN_USER" >/dev/null 2>&1; then
 	TUN_USER_CREATED=1
 fi
 
-echo "== 安装 sing-box-tun 与 ready 等待脚本 =="
+echo "== 安装 sing-box-tun 与 ready 等待脚本（先写入 root 只写副本，再以 $TUN_USER 校验） =="
 install -d -o root -g root -m 0755 "$LIBEXEC_ROOT"
-install -o root -g root -m 0755 "$SING_BOX_SRC" "$WORKDIR/sing-box-tun"
-check_no_file_caps "$WORKDIR/sing-box-tun"
-verify_sing_box_version "$WORKDIR/sing-box-tun"
-mv -f "$WORKDIR/sing-box-tun" "$TUN_BIN"
-install -o root -g root -m 0755 "$WAIT_READY_SRC" "$WORKDIR/wait-proxy-ready"
-check_no_file_caps "$WORKDIR/wait-proxy-ready"
-mv -f "$WORKDIR/wait-proxy-ready" "$WAIT_READY_BIN"
+TUN_BIN_STAGE="$LIBEXEC_ROOT/.sing-box-tun.new.$$"
+install -o root -g root -m 0755 "$SING_BOX_SRC" "$TUN_BIN_STAGE"
+check_no_file_caps "$TUN_BIN_STAGE"
+verify_sing_box_version_as "$TUN_USER" "$TUN_BIN_STAGE"
+mv -f "$TUN_BIN_STAGE" "$TUN_BIN"
+TUN_BIN_STAGE=""
+
+WAIT_READY_STAGE="$LIBEXEC_ROOT/.wait-proxy-ready.new.$$"
+install -o root -g root -m 0755 "$WAIT_READY_SRC" "$WAIT_READY_STAGE"
+check_no_file_caps "$WAIT_READY_STAGE"
+mv -f "$WAIT_READY_STAGE" "$WAIT_READY_BIN"
+WAIT_READY_STAGE=""
 
 echo "== 生成 TUN 配置 =="
 install -d -o root -g root -m 0755 "$TUN_CONFIG_DIR"
@@ -324,7 +338,7 @@ render_tun_config "$TUN_TEMPLATE" "$TUN_EXCLUDE_FILE" "$tmp_cfg" "$PORT" "$uids"
 check_tun_address_conflict "$tmp_cfg"
 chown root:"$TUN_USER" "$tmp_cfg"
 chmod 0640 "$tmp_cfg"
-runuser -u "$TUN_USER" -- "$TUN_BIN" check -c "$tmp_cfg" || fail "sing-box check 失败"
+run_as_unprivileged_binary_check "$TUN_USER" "$TUN_BIN" check -c "$tmp_cfg" || fail "sing-box check 失败"
 install -o root -g "$TUN_USER" -m 0640 "$tmp_cfg" "$TUN_CONFIG"
 rm -f "$tmp_cfg"
 

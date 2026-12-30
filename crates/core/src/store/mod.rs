@@ -20,13 +20,30 @@ pub use state::{load_state_from_conn, save_content_to_conn, save_state_to_conn};
 
 pub fn open_db_at(path: &Path) -> Result<Connection> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::deployment::ensure_private_dir(parent)?;
+    }
+    let sidecars = [
+        path.to_path_buf(),
+        path.with_file_name(format!(
+            "{}-wal",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        )),
+        path.with_file_name(format!(
+            "{}-shm",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        )),
+    ];
+    for p in &sidecars {
+        crate::deployment::tighten_private_file(p)?;
     }
     let conn = Connection::open(path)?;
     conn.busy_timeout(std::time::Duration::from_millis(3000))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     init_schema(&conn)?;
+    for p in &sidecars {
+        crate::deployment::tighten_private_file(p)?;
+    }
     Ok(conn)
 }
 

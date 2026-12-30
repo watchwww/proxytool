@@ -132,8 +132,10 @@ async fn fetch_git_spec(
     allowed_git_hosts: &[String],
 ) -> Result<String> {
     let (repo, git_ref, path) = parse_and_validate_git_spec(spec, allowed_git_hosts)?;
-    let dir = data_dir.join("git-cache").join(git_cache_key(&repo));
-    std::fs::create_dir_all(&dir)?;
+    let cache_root = data_dir.join("git-cache");
+    proxytool_core::deployment::ensure_private_dir(&cache_root)?;
+    let dir = cache_root.join(git_cache_key(&repo));
+    proxytool_core::deployment::ensure_private_dir(&dir)?;
     let dir_s = dir.to_string_lossy().into_owned();
     let mut init_args = GIT_HARDENING_ARGS.to_vec();
     init_args.extend(["init", "--quiet", "--", dir_s.as_str()]);

@@ -2,7 +2,7 @@
 
 多协议订阅、节点测量与多部署独立代理控制工具（Rust 2024 Workspace，配置适配 sing-box）。
 
-架构与决策见 [ADR-0005：无特权控制面与 SQLite 单一配置真源](docs/adr/0005-无特权控制面与SQLite单一配置真源.md)、[ADR-0004：独立部署与期望状态对账架构](docs/adr/0004-独立部署与期望状态对账架构.md) 与 [GLOSSARY.md](GLOSSARY.md)。
+架构与决策见 [ADR-0005：无特权控制面与 SQLite 单一配置真源](docs/adr/0005-无特权控制面与SQLite单一配置真源.md)、[ADR-0006：运行目录权限、沙箱地址族与 TUN 验收边界](docs/adr/0006-运行目录权限沙箱地址族与TUN验收边界.md)、[ADR-0004：独立部署与期望状态对账架构](docs/adr/0004-独立部署与期望状态对账架构.md) 与 [GLOSSARY.md](GLOSSARY.md)。
 
 ## 产物与 Workspace 结构
 
@@ -76,11 +76,11 @@ proxytool --server main job follow <job_id>
 
 所有部署模板与脚本统一位于 `deploy/`：
 
-- `deploy/systemd/`：`proxytool-server@.service`（`Type=notify`、无 capability、`PROXYTOOL_ALLOWED_GIT_HOSTS`）、`proxytool-tun.service`、`tun.json`、`tun-agy.txt`
-- `deploy/scripts/install-server.sh`：安装/升级 `proxytool-server@<server>`（创建专用 UID `proxytool-<server>`，同步 TUN `exclude_uid`）
-- `deploy/scripts/uninstall-server.sh`：停止/移除部署（加 `--purge` 删除数据与专用 UID 并同步 TUN `exclude_uid`）
+- `deploy/systemd/`：`proxytool-server@.service`（`Type=notify`、无 capability、`PROXYTOOL_ALLOWED_GIT_HOSTS`、`RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`）、`proxytool-tun.service`、`tun.json`、`tun-agy.txt`
+- `deploy/scripts/install-server.sh`：安装/升级 `proxytool-server@<server>`（创建专用 UID `proxytool-<server>`，写入 `/etc/tmpfiles.d/proxytool-<server>.conf` 将 `/run/proxytool/<server>` 设为 `2750 <user>:proxytool-client` 以自动继承 Socket 属组，同步 TUN `exclude_uid`）
+- `deploy/scripts/uninstall-server.sh`：停止/移除部署（含 `tmpfiles.d` 配置与运行目录，加 `--purge` 删除数据与专用 UID 并同步 TUN `exclude_uid`）
 - `deploy/scripts/install-tun.sh`：安装/卸载独立 `proxytool-tun` 服务（仅授予 `CAP_NET_ADMIN`，从宿主机部署并集自动发现 `exclude_uid`）
-- `deploy/scripts/wait-proxy-ready.py`：TUN 启动前本地 SOCKS5 握手等待（不访问外网）
+- `deploy/scripts/wait-proxy-ready.py`：TUN 启动前本地 SOCKS5 握手等待（不访问外网；unit 经 `/usr/bin/setpriv --inh-caps=-all --ambient-caps=-all` 剥离 `CAP_NET_ADMIN`）
 - `deploy/scripts/migrate-systemd.sh`：将旧双部署（系统级 10808 / 用户级 11808）一次性迁移为 `main` / `backup`，并通过 RPC 将旧 `config.toml`/`subs.json` 导入 SQLite v5（支持 `--dry-run`、失败自动回滚、`--rollback [--backup-dir <dir>]`）
 
 ```bash
@@ -101,7 +101,7 @@ sudo deploy/scripts/migrate-systemd.sh
 sudo deploy/scripts/migrate-systemd.sh --rollback --backup-dir /var/backups/proxytool-<ts>
 ```
 
-> 说明：11808（`backup`）迁移默认复用登录用户 SSH 私钥副本到 `/var/lib/proxytool/backup/.ssh/clone_key`（`0600`），保留原账号权限，并非最小权限 Deploy key；备份目录为 root `0700` 独占。
+> 说明：11808（`backup`）迁移默认复用登录用户 SSH 私钥副本到 `/var/lib/proxytool/backup/.ssh/clone_key`（`0600`），保留原账号权限，并非最小权限 Deploy key；备份目录为 root `0700` 独占。公开仓库建议优先验证匿名 GitHub API / `raw.githubusercontent.com` 或单仓库只读 Deploy Key 以淘汰个人私钥。
 
 ## agy 代理与登录诊断
 
@@ -112,10 +112,18 @@ scripts/agy-proxy.sh            # 本次会话走代理，默认端口 11808（�
 scripts/agy-probe.py --port 10808
 ```
 
-## 约束说明
+## 运行约束与 TUN 共存边界
+
+| 运行方式 | TUN 共存 |
+|---|---|
+| 系统级专用 UID Server（`proxytool-server@<name>`） | 支持（UID 自动写入 `exclude_uid`） |
+| 普通用户直接运行 Server，TUN 关闭 | 支持 |
+| 普通用户直接运行 Server，TUN 开启 | 不保证支持（不将普通用户 UID 加入 `exclude_uid`），需显式配置绕行 |
 
 - `proxytool-server` 与 `proxytool` 需同版本构建部署，不做跨版本 RPC 兼容。
 - SQLite（`/var/lib/proxytool/<server>/data/state.db`，schema v5）是唯一业务配置与状态真源；不再使用 `config.toml`、`subs.json` 或 `shutdown_intent`。
+- `proxytool-server` 与 `proxytool` 入口均设置 `umask(0077)`；无 `PROXYTOOL_SOCKET_GROUP` 时 Socket 为 `0600`，私有目录/文件（数据目录、`state.db`、锁、日志、sing-box 与临时 Probe 配置、`git-cache`、`export --output`）强制 `0700`/`0600` 并拒绝符号链接。
+- Server 专用 UID 禁止加入 `proxytool-client`（或 `PROXYTOOL_SOCKET_GROUP`），安装阶段与 Server 启动阶段均会强制校验并拒绝。
 - `settings.listen_addr` 默认 `127.0.0.1`；允许通过 `settings set --listen-addr` 或 `proxy create/update --listen-addr` 改为非回环 IP，CLI 会提示无认证开放代理风险，且不自动修改防火墙。
 - `git+ssh://` 订阅受 `PROXYTOOL_ALLOWED_GIT_HOSTS` 限制（unit 默认 `github.com`，留空禁用）；HTTP(S) 重定向每跳均校验协议。
 - 修改 `probe_url` / `probe_timeout` 会推进测量代次并使全部节点测量字段置为未知（非死亡）；修改 `ip_api_url` 仅清空出口 IP/国家码。
