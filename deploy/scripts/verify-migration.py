@@ -194,9 +194,47 @@ def verify(old_db: str, new_db: str, config_toml: str, subs_json: str) -> None:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+def apply_legacy_settings(db_path: str, config_toml: str) -> None:
+    """在 Server 停机且 v5 schema 已由 Rust 初始化后，写入旧 config.toml 的有效 settings，
+    避免经运行期 settings.set RPC 触发误失效并清空旧节点测量历史。"""
+    want = expected_settings(config_toml)
+    conn = sqlite3.connect(db_path)
+    try:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version != 5:
+            raise SystemExit(f"DB user_version={version}，预期 5")
+        assignments = ", ".join(f"{f}=?" for f in ORDERED_FIELDS)
+        vals = [
+            (
+                1
+                if f in BOOL_FIELDS and want[f]
+                else 0
+                if f in BOOL_FIELDS
+                else json.dumps(want[f], ensure_ascii=False)
+                if f in LIST_FIELDS
+                else want[f]
+            )
+            for f in ORDERED_FIELDS
+        ]
+        with conn:
+            cur = conn.execute(f"UPDATE settings SET {assignments} WHERE id = 1", vals)
+            if cur.rowcount != 1:
+                raise SystemExit(f"更新 settings 影响行数异常：{cur.rowcount}（预期 1）")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        conn.close()
+
+
 def main() -> None:
+    if len(sys.argv) == 4 and sys.argv[1] == "--apply-settings":
+        apply_legacy_settings(sys.argv[2], sys.argv[3])
+        print("已写入旧 config.toml 对应 settings（保留旧节点测量历史）")
+        return
     if len(sys.argv) != 5:
-        raise SystemExit(f"用法：{sys.argv[0]} <old.db> <new.db> <config.toml> <subs.json>")
+        raise SystemExit(
+            f"用法：{sys.argv[0]} <old.db> <new.db> <config.toml> <subs.json>\n"
+            f"      {sys.argv[0]} --apply-settings <new.db> <config.toml>"
+        )
     verify(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4])
     print("迁移语义校验通过：integrity_check/user_version/nodes/node_sources/settings/subscriptions 均一致")
 

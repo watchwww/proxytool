@@ -1147,6 +1147,31 @@ copy_one_deployment_data() {
 	fi
 }
 
+apply_legacy_settings_offline() {
+	local server="$1" src="$2" user="$3" group="$4"
+	local unit="proxytool-server@$server.service"
+	local db="$STATE_ROOT/$server/data/state.db"
+	echo "== 停机写入 $server 旧 config.toml 有效 settings（避免触发测量误失效） =="
+	"$SYSTEMCTL" stop "$unit" || fail "停止 $unit 以写入旧 settings 失败"
+	local i active
+	for i in $(seq 1 40); do
+		active="$(system_prop "$unit" ActiveState)"
+		[[ "$active" == "inactive" || "$active" == "failed" ]] && break
+		sleep 0.25
+	done
+	[[ "$active" == "inactive" || "$active" == "failed" ]] || fail "$unit 未停止（ActiveState=$active）"
+	python3 "$SCRIPT_DIR/verify-migration.py" --apply-settings "$db" "$src/config.toml" ||
+		fail "$server 写入旧 config.toml 到 SQLite settings 失败"
+	local f
+	for f in "$db" "$db-wal" "$db-shm"; do
+		if [[ -e "$f" ]]; then
+			chown "$user:$group" "$f" || fail "$server 恢复 $f 属主失败"
+			chmod 0600 "$f" || fail "$server 恢复 $f 权限失败"
+		fi
+	done
+	start_and_verify_server "$server"
+}
+
 import_legacy_config_via_rpc() {
 	local server="$1" src="$2"
 	local cfg_toml="$src/config.toml" subs_json="$src/subs.json"
@@ -1662,9 +1687,11 @@ do_migrate() {
 	install_new_deployments
 	copy_data_and_ssh
 	start_and_verify_server main
+	apply_legacy_settings_offline main "$BACKUP_DIR/main" "$MAIN_USER" "$MAIN_GROUP"
 	import_legacy_config_via_rpc main "$BACKUP_DIR/main"
 	verify_new_db_matches_backup main
 	start_and_verify_server backup
+	apply_legacy_settings_offline backup "$BACKUP_DIR/backup" "$BACKUP_USER" "$BACKUP_GROUP"
 	import_legacy_config_via_rpc backup "$BACKUP_DIR/backup"
 	verify_new_db_matches_backup backup
 	create_and_enable_default_proxy main 10808

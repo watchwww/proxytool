@@ -147,6 +147,16 @@ def main() -> None:
         c.close()
         expect_fail(lambda: MOD.verify(old_db, bad_ver, cfg, subs), "user_version 不符")
 
+        # --apply-settings 覆盖默认 settings 但不改动旧 nodes 测量历史
+        apply_db = os.path.join(tmpdir, "apply.db")
+        shutil.copyfile(new_db, apply_db)
+        c = sqlite3.connect(apply_db)
+        c.execute("UPDATE settings SET probe_timeout = 12, probe_url = 'https://default.example/'")
+        c.commit()
+        c.close()
+        MOD.apply_legacy_settings(apply_db, cfg)
+        MOD.verify(old_db, apply_db, cfg, subs)
+
         print("F209 迁移语义校验反例测试全部通过")
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
