@@ -1,0 +1,36 @@
+[Unit]
+Description=proxytool TUN transparent proxy
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=proxytool-tun
+Group=proxytool-tun
+ExecStartPre=/usr/local/libexec/proxytool/wait-proxy-ready
+ExecStart=/usr/local/libexec/proxytool/sing-box-tun run -c /etc/proxytool/tun.json
+
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=true
+
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+ProtectKernelLogs=true
+RestrictSUIDSGID=true
+
+# 等待的 Proxy Ready 超时后失败退出，由 systemd 在 StartLimit 范围内有限重试。
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=40s
+TimeoutStopSec=15s
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

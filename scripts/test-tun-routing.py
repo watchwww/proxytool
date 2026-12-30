@@ -53,22 +53,22 @@ root = pathlib.Path(__file__).resolve().parent.parent
 with tempfile.TemporaryDirectory() as tmp, listener() as direct, listener() as upstream:
     rules = pathlib.Path(tmp, "rules")
     rules.write_text(
-        (root / "systemd/tun-agy.txt").read_text() + "local.play.googleapis.com\n"
+        (root / "deploy/systemd/tun-agy.txt").read_text() + "local.play.googleapis.com\n"
     )
-    cfg = json.loads(
-        subprocess.check_output(
-            [
-                root / "scripts/install-tun.sh",
-                "--dry-run",
-                "--exclude-uid",
-                "1234",
-                "--exclude-file",
-                rules,
-                "--port",
-                str(upstream.getsockname()[1]),
-            ]
-        )
+    rendered = pathlib.Path(tmp, "rendered.json")
+    subprocess.check_call(
+        [
+            "bash",
+            "-c",
+            'source "$1"; render_tun_config "$TUN_TEMPLATE" "$2" "$3" "$4" 1234',
+            "_",
+            str(root / "deploy/scripts/lib.sh"),
+            str(rules),
+            str(rendered),
+            str(upstream.getsockname()[1]),
+        ]
     )
+    cfg = json.loads(rendered.read_text())
     with listener() as reserved:
         port = reserved.getsockname()[1]
     cfg["inbounds"] = [

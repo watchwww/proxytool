@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 preview() {
-    scripts/install-tun.sh --dry-run --exclude-uid 1234 --exclude-file "$tmp/rules" > "$tmp/config.json"
+    bash -c 'source deploy/scripts/lib.sh; render_tun_config "$TUN_TEMPLATE" "$1" "$2" "$DEFAULT_TUN_PORT" 1234' _ "$tmp/rules" "$tmp/config.json"
 }
 printf '%s\n' 'default direct' 'proxy *.Googleapis.com' 'private.googleapis.com' '203.0.113.0/24' > "$tmp/rules"
 preview

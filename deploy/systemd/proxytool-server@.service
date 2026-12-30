@@ -1,0 +1,51 @@
+[Unit]
+Description=proxytool server（部署 %i）
+Documentation=https://github.com/proxytool/proxytool
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=proxytool-%i
+Group=proxytool-%i
+Environment=HOME=/var/lib/proxytool/%i
+Environment=PROXYTOOL_DEPLOYMENT=%i
+Environment=PROXYTOOL_SOCKET_GROUP=proxytool-client
+# 限制 git+ssh:// 订阅允许访问的主机（逗号分隔，留空表示禁止 git+ssh://）；如需其他主机请按部署添加。
+Environment=PROXYTOOL_ALLOWED_GIT_HOSTS=github.com
+Environment=PATH=/usr/local/libexec/proxytool/%i:/usr/local/libexec/proxytool:/usr/local/bin:/usr/bin:/bin
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+
+ExecStart=/usr/local/libexec/proxytool/%i/proxytool-server
+
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+StateDirectory=proxytool/%i
+StateDirectoryMode=0700
+RuntimeDirectory=proxytool/%i
+RuntimeDirectoryMode=0755
+WorkingDirectory=/var/lib/proxytool/%i
+
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectKernelLogs=true
+RestrictSUIDSGID=true
+
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=60s
+TimeoutStopSec=60s
+# 正常 stop/restart 停止全部 Proxy（启动后恢复持久 Proxy）；Server 异常崩溃（SIGKILL/OOM）时保留持久 Proxy 供新 Server 验证接管。
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target
