@@ -366,7 +366,7 @@ def test_f403_f404_counterexamples(tmpdir: str) -> None:
         "数据库 system 逻辑快照不一致",
     )
 
-    # 反例 3：新部署用户/运行目录残留或新单元仍 active。
+    # 反例 3：新部署用户/运行目录残留、tmpfiles.d 残留或新单元仍 active。
     bad_leftover = json.loads(json.dumps(before))
     bad_leftover["new_users_exist"]["proxytool-main"] = True
     bad_leftover["new_units_active"]["proxytool-server@main.service"] = "active"
@@ -377,6 +377,23 @@ def test_f403_f404_counterexamples(tmpdir: str) -> None:
         call_fn("f4_verify_legacy_restored", before_path, bad_leftover_path),
         "回滚后有用户与单元残留",
         "残留迁移资源 new_users_exist.proxytool-main",
+    )
+
+    # 反例 4：回滚后 tmpfiles.d 配置文件残留必须拒绝。
+    before_tf = json.loads(json.dumps(before))
+    before_tf["new_paths_exist"]["/etc/tmpfiles.d/proxytool-main.conf"] = False
+    before_tf_path = os.path.join(tmpdir, "before_tf.json")
+    with open(before_tf_path, "w", encoding="utf-8") as fh:
+        json.dump(before_tf, fh)
+    after_tf = json.loads(json.dumps(before_tf))
+    after_tf["new_paths_exist"]["/etc/tmpfiles.d/proxytool-main.conf"] = True
+    after_tf_path = os.path.join(tmpdir, "after_tf.json")
+    with open(after_tf_path, "w", encoding="utf-8") as fh:
+        json.dump(after_tf, fh)
+    expect_fail(
+        call_fn("f4_verify_legacy_restored", before_tf_path, after_tf_path),
+        "回滚后 tmpfiles.d 配置残留",
+        "残留迁移资源 new_paths_exist./etc/tmpfiles.d/proxytool-main.conf",
     )
 
 
@@ -438,13 +455,329 @@ def test_f408_and_summary_semantics(tmpdir: str) -> None:
     expect_fail(call_fn("write_summary", tsv, out_json, fake_sbin, fake_cbin), "summary 空结果拒绝", "为空")
 
 
+def test_f4_contract_and_isolation_counterexamples(tmpdir: str) -> None:
+    import grp
+    import pwd
+    import stat
+
+    cur_user = pwd.getpwuid(os.getuid()).pw_name
+    cur_group = grp.getgrgid(os.getgid()).gr_name
+    other_group = "root" if cur_group != "root" else "nogroup"
+    other_user = "root" if cur_user != "root" else "nobody"
+
+    # 1. tmpfiles.d 与运行目录契约（正例 + 放宽权限/属主/属组/缺规则/符号链接反例）
+    run_dir = os.path.join(tmpdir, "run-main")
+    os.makedirs(run_dir, mode=0o700)
+    os.chmod(run_dir, 0o2750)
+    tf_conf = os.path.join(tmpdir, "proxytool-main.conf")
+    with open(tf_conf, "w", encoding="utf-8") as fh:
+        fh.write(
+            f"d /run/proxytool 0755 root root -\n"
+            f"d {run_dir} 2750 {cur_user} {cur_group} -\n"
+        )
+    if stat.S_IMODE(os.lstat(run_dir).st_mode) == 0o2750:
+        expect_ok(
+            call_fn("f4_assert_tmpfiles_and_rundir", "main", run_dir, tf_conf, cur_user, cur_group, run_dir),
+            "tmpfiles.d 与 2750 运行目录正例",
+        )
+    for bad_mode, label in ((0o0750, "运行目录缺少 setgid 位"), (0o0777, "运行目录权限放宽为 0777")):
+        os.chmod(run_dir, bad_mode)
+        expect_fail(
+            call_fn("f4_assert_tmpfiles_and_rundir", "main", run_dir, tf_conf, cur_user, cur_group, run_dir),
+            label,
+            "运行目录权限异常",
+        )
+    os.chmod(run_dir, 0o2750)
+    if stat.S_IMODE(os.lstat(run_dir).st_mode) == 0o2750:
+        tf_wrong_owner = os.path.join(tmpdir, "tf-wrong-owner.conf")
+        with open(tf_wrong_owner, "w", encoding="utf-8") as fh:
+            fh.write(f"d {run_dir} 2750 {other_user} {cur_group} -\n")
+        expect_fail(
+            call_fn("f4_assert_tmpfiles_and_rundir", "main", run_dir, tf_wrong_owner, other_user, cur_group, run_dir),
+            "运行目录属主错误",
+            "属主/属组异常",
+        )
+        tf_wrong_group = os.path.join(tmpdir, "tf-wrong-group.conf")
+        with open(tf_wrong_group, "w", encoding="utf-8") as fh:
+            fh.write(f"d {run_dir} 2750 {cur_user} {other_group} -\n")
+        expect_fail(
+            call_fn("f4_assert_tmpfiles_and_rundir", "main", run_dir, tf_wrong_group, cur_user, other_group, run_dir),
+            "运行目录属组错误",
+            "属主/属组异常",
+        )
+    bad_tf = os.path.join(tmpdir, "bad-tmpfiles.conf")
+    with open(bad_tf, "w", encoding="utf-8") as fh:
+        fh.write(f"d {run_dir} 0755 {cur_user} {cur_group} -\n")
+    expect_fail(
+        call_fn("f4_assert_tmpfiles_and_rundir", "main", run_dir, bad_tf, cur_user, cur_group, run_dir),
+        "tmpfiles.d 规则权限错误",
+        "缺少预期规则",
+    )
+    run_link = os.path.join(tmpdir, "run-link")
+    os.symlink(run_dir, run_link)
+    expect_fail(
+        call_fn("f4_assert_tmpfiles_and_rundir", "main", run_link, tf_conf, cur_user, cur_group, run_dir),
+        "运行目录为符号链接",
+        "真实目录",
+    )
+
+    # 2. Server 零 capability 与 systemd 沙箱契约
+    proc_root = os.path.join(tmpdir, "proc-sandbox")
+    pid_dir = os.path.join(proc_root, "4242")
+    os.makedirs(pid_dir, exist_ok=True)
+    good_status = (
+        "Name:\tproxytool-server\n"
+        "CapInh:\t0000000000000000\n"
+        "CapPrm:\t0000000000000000\n"
+        "CapEff:\t0000000000000000\n"
+        "CapAmb:\t0000000000000000\n"
+    )
+    with open(os.path.join(pid_dir, "status"), "w", encoding="utf-8") as fh:
+        fh.write(good_status)
+    good_props = (
+        "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n"
+        "NoNewPrivileges=yes\n"
+        "UMask=0077\n"
+    )
+    expect_ok(
+        call_fn("f4_assert_server_sandbox", "4242", good_props, proc_root),
+        "Server 零 capability 与沙箱属性正例",
+    )
+    for field in ("CapEff", "CapAmb"):
+        with open(os.path.join(pid_dir, "status"), "w", encoding="utf-8") as fh:
+            fh.write(good_status.replace(f"{field}:\t0000000000000000", f"{field}:\t0000000000001000"))
+        expect_fail(
+            call_fn("f4_assert_server_sandbox", "4242", good_props, proc_root),
+            f"Server 存在非预期 {field}",
+            f"非预期 capability：{field}",
+        )
+    with open(os.path.join(pid_dir, "status"), "w", encoding="utf-8") as fh:
+        fh.write(good_status)
+    expect_fail(
+        call_fn(
+            "f4_assert_server_sandbox",
+            "4242",
+            good_props.replace("AF_NETLINK", ""),
+            proc_root,
+        ),
+        "RestrictAddressFamilies 缺少 AF_NETLINK",
+        "AF_NETLINK",
+    )
+    expect_fail(
+        call_fn("f4_assert_server_sandbox", "4242", good_props.replace("UMask=0077", "UMask=0022"), proc_root),
+        "UMask 过宽",
+        "UMask='0022'",
+    )
+    expect_fail(
+        call_fn(
+            "f4_assert_server_sandbox",
+            "4242",
+            good_props.replace("NoNewPrivileges=yes", "NoNewPrivileges=no"),
+            proc_root,
+        ),
+        "NoNewPrivileges 未启用",
+        "NoNewPrivileges='no'",
+    )
+
+    # 3. 非授权 UID 实际 RPC 拒绝检查（连接成功并完成 hello 交互必须拒绝）
+    sock_path = os.path.join(tmpdir, "unauth.sock")
+    fake_db = os.path.join(tmpdir, "fake-state.db")
+    with open(fake_db, "wb") as fh:
+        fh.write(b"secret")
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(sock_path)
+    srv.listen(2)
+    stop_ev = threading.Event()
+
+    def serve_rpc() -> None:
+        srv.settimeout(0.2)
+        while not stop_ev.is_set():
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                continue
+            with conn:
+                conn.recv(4096)
+                conn.sendall(b'{"id":1,"status":"applied"}\n')
+
+    thr = threading.Thread(target=serve_rpc, daemon=True)
+    thr.start()
+    try:
+        expect_fail(
+            call_fn("f4_assert_unauthorized_access_denied", sock_path, fake_db, "unauth"),
+            "非授权 UID 实际 RPC 连接成功",
+            "实际连接成功",
+        )
+        if os.geteuid() != 0:
+            os.chmod(sock_path, 0o000)
+            expect_fail(
+                call_fn("f4_assert_unauthorized_access_denied", sock_path, fake_db, "unauth"),
+                "非授权 UID Socket 被拒但数据库可读",
+                "不应读取",
+            )
+            os.chmod(fake_db, 0o000)
+            expect_ok(
+                call_fn("f4_assert_unauthorized_access_denied", sock_path, fake_db, "unauth"),
+                "非授权 UID Socket 与数据库均被 PermissionError 拒绝",
+            )
+    finally:
+        stop_ev.set()
+        thr.join(timeout=2)
+        srv.close()
+        try:
+            os.chmod(fake_db, 0o600)
+        except OSError:
+            pass
+
+    # 4. migrate-systemd.sh：预存 tmpfiles.d 配置拒绝覆盖且不破坏哨兵；默认不复制个人私钥
+    migrate_path = os.path.join(REPO_ROOT, "deploy", "scripts", "migrate-systemd.sh")
+    with open(migrate_path, encoding="utf-8") as fh:
+        migrate_src = fh.read()
+    migrate_funcs = migrate_src.split("# ---------------- 入口 ----------------", 1)[0]
+    migrate_lib = os.path.join(tmpdir, "migrate-funcs.sh")
+    with open(migrate_lib, "w", encoding="utf-8") as fh:
+        fh.write(migrate_funcs)
+
+    fake_root = os.path.join(tmpdir, "fake-root")
+    for rel in (
+        "etc/tmpfiles.d",
+        "etc/systemd/system",
+        "var/lib/proxytool/config",
+        "var/lib/proxytool/data",
+        "var/lib/proxytool/.ssh",
+        "home/tester/.config/systemd/user",
+        "home/tester/.config/proxytool",
+        "home/tester/.local/share/proxytool",
+        "home/tester/.ssh",
+    ):
+        os.makedirs(os.path.join(fake_root, rel), exist_ok=True)
+    sentinel_tf = os.path.join(fake_root, "etc/tmpfiles.d/proxytool-main.conf")
+    with open(sentinel_tf, "w", encoding="utf-8") as fh:
+        fh.write("# sentinel-tmpfiles\n")
+    for rel, content in (
+        ("etc/systemd/system/proxytool-server.service", "[Unit]\n"),
+        ("etc/systemd/system/proxytool.service", "[Unit]\n"),
+        ("home/tester/.config/systemd/user/proxytool-server.service", "[Unit]\n"),
+        ("home/tester/.config/systemd/user/proxytool.service", "[Unit]\n"),
+        ("var/lib/proxytool/config/config.toml", ""),
+        ("var/lib/proxytool/config/subs.json", "[]"),
+        ("var/lib/proxytool/data/state.db", ""),
+        ("home/tester/.config/proxytool/config.toml", ""),
+        ("home/tester/.config/proxytool/subs.json", '[{"name":"s","url":"git+ssh://git@github.com/u/r.git#main:x.txt"}]'),
+        ("home/tester/.local/share/proxytool/state.db", ""),
+    ):
+        with open(os.path.join(fake_root, rel), "w", encoding="utf-8") as fh:
+            fh.write(content)
+
+    # 重写 SCRIPT_DIR 以正确 source deploy/scripts/lib.sh
+    real_lib = os.path.join(REPO_ROOT, "deploy", "scripts", "lib.sh")
+    patched_funcs = migrate_funcs.replace('source "$SCRIPT_DIR/lib.sh"', f'source "{real_lib}"')
+    with open(migrate_lib, "w", encoding="utf-8") as fh:
+        fh.write(patched_funcs)
+
+    def run_migrate_preflight(extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        env = os.environ.copy()
+        env["PROXYTOOL_ROOT"] = fake_root
+        env["PROXYTOOL_SYSTEMCTL"] = "true"
+        if extra_env:
+            env.update(extra_env)
+        script = (
+            f'source "{migrate_lib}"; '
+            f'LOGIN_USER="{cur_user}"; LOGIN_HOME="{fake_root}/home/tester"; '
+            f'LOGIN_UID="{os.getuid()}"; LOGIN_GID="{os.getgid()}"; '
+            'OLD_USER_CONFIG="$LOGIN_HOME/.config/proxytool"; '
+            'OLD_USER_DATA="$LOGIN_HOME/.local/share/proxytool"; '
+            'OLD_USER_DB="$OLD_USER_DATA/state.db"; '
+            'OLD_USER_SUBS="$OLD_USER_CONFIG/subs.json"; '
+            'OLD_USER_CONFIG_TOML="$OLD_USER_CONFIG/config.toml"; '
+            'OLD_USER_UNIT_DIR="$LOGIN_HOME/.config/systemd/user"; '
+            'OLD_USER_UNIT="$OLD_USER_UNIT_DIR/proxytool-server.service"; '
+            'OLD_USER_PROXY_UNIT="$OLD_USER_UNIT_DIR/proxytool.service"; '
+            'preflight'
+        )
+        return subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True)
+
+    expect_fail(run_migrate_preflight(), "preflight 拒绝预存 tmpfiles.d 配置", "proxytool-main.conf")
+    assert open(sentinel_tf, encoding="utf-8").read() == "# sentinel-tmpfiles\n", "哨兵 tmpfiles.d 被修改"
+
+    os.remove(sentinel_tf)
+    expect_fail(
+        run_migrate_preflight(),
+        "未指定 --login-key 且含 git+ssh:// 时拒绝默认复制个人私钥",
+        "不再默认复制登录用户个人 SSH 私钥",
+    )
+    # 若 backup 旧订阅全部为 HTTP/HTTPS 且未传 --login-key，preflight 应放过 SSH 检查（不再要求 id_ed25519）。
+    with open(os.path.join(fake_root, "home/tester/.config/proxytool/subs.json"), "w", encoding="utf-8") as fh:
+        fh.write('[{"name":"http-only","url":"https://raw.githubusercontent.com/u/r/main/s.txt"}]')
+    res_http_only = run_migrate_preflight()
+    assert "不再默认复制登录用户个人 SSH 私钥" not in (res_http_only.stderr + res_http_only.stdout)
+    assert "SSH 私钥不存在" not in (res_http_only.stderr + res_http_only.stdout)
+    assert "LoadState=" in (res_http_only.stderr + res_http_only.stdout), (
+        f"HTTP-only 订阅在无 id_ed25519 时应通过 SSH 检查并进入单元状态检查：{res_http_only.stderr!r}"
+    )
+
+    # 5. install-server.sh：安装失败回滚同时恢复旧 tmpfiles.d 与旧运行目录属性
+    inst_path = os.path.join(REPO_ROOT, "deploy", "scripts", "install-server.sh")
+    with open(inst_path, encoding="utf-8") as fh:
+        inst_src = fh.read()
+    m_start = inst_src.index("return_rollback() {")
+    m_end = inst_src.index("\n# 创建/确认系统用户与组", m_start)
+    rollback_fn = inst_src[m_start:m_end]
+    rb_workdir = os.path.join(tmpdir, "inst-workdir")
+    rb_root = os.path.join(tmpdir, "inst-root")
+    rb_tf_dir = os.path.join(rb_root, "etc/tmpfiles.d")
+    rb_run_dir = os.path.join(rb_root, "run/proxytool/main")
+    os.makedirs(rb_workdir, mode=0o700)
+    os.makedirs(rb_tf_dir, exist_ok=True)
+    os.makedirs(rb_run_dir, exist_ok=True)
+    rb_tf = os.path.join(rb_tf_dir, "proxytool-main.conf")
+    with open(os.path.join(rb_workdir, "old.tmpfiles.conf"), "w", encoding="utf-8") as fh:
+        fh.write("# old-tmpfiles\n")
+    with open(rb_tf, "w", encoding="utf-8") as fh:
+        fh.write("# mutated-tmpfiles\n")
+    os.chmod(rb_run_dir, 0o777)
+    rb_script = (
+        f'{rollback_fn}\n'
+        'install() { local src dst; while [[ $# -gt 0 ]]; do case "$1" in -o|-g|-m) shift 2;; *) src="$1"; dst="$2"; break;; esac; done; cp -f "$src" "$dst"; }\n'
+        'chown() { :; }\n'
+        f'ROOT="{rb_root}"; SYSTEMCTL="true"; SERVER="main"; UNIT_INSTANCE="proxytool-server@main.service"; '
+        f'WORKDIR="{rb_workdir}"; TMPFILES_CONF="{rb_tf}"; RUN_ROOT="{rb_root}/run/proxytool"; '
+        f'SYSTEMD_UNIT_DIR="{rb_root}/etc/systemd/system"; SERVER_UNIT_TEMPLATE="{rb_root}/etc/systemd/system/proxytool-server@.service"; '
+        f'SERVER_BIN="{rb_root}/bin/s"; SING_BOX_DST="{rb_root}/bin/sb"; CLI_BINARY=""; '
+        f'BASE_DIR="{rb_root}/var/lib/proxytool/main"; SERVER_BIN_DIR="{rb_root}/libexec/main"; '
+        f'TMPFILES_EXISTED=1; CREATED_RUN_DIR=0; OLD_RUN_DIR_META="{os.getuid()} {os.getgid()} 750"; '
+        'UNIT_EXISTED=0; UNIT_TEMPLATE_EXISTED=0; SERVER_BIN_EXISTED=0; SING_BOX_EXISTED=0; '
+        'CREATED_BASE=0; CREATED_BIN_DIR=0; CREATED_USER=0; '
+        'return_rollback'
+    )
+    expect_ok(subprocess.run(["bash", "-c", rb_script], text=True, capture_output=True), "install-server return_rollback 恢复")
+    assert open(rb_tf, encoding="utf-8").read() == "# old-tmpfiles\n", "回滚未恢复旧 tmpfiles.d 配置"
+    assert stat.S_IMODE(os.lstat(rb_run_dir).st_mode) == 0o750, "回滚未恢复旧运行目录权限 0750"
+
+    # 6. verify-f4-root.sh 源码契约核对
+    with open(SCRIPT, encoding="utf-8") as fh:
+        f4_src = fh.read()
+    for token in (
+        "/etc/tmpfiles.d/proxytool-main.conf",
+        "/etc/tmpfiles.d/proxytool-backup.conf",
+        "F409c",
+        "f4_assert_tmpfiles_and_rundir",
+        "f4_assert_server_sandbox",
+        "f4_assert_unauthorized_access_denied",
+    ):
+        assert token in f4_src, f"verify-f4-root.sh 缺少契约校验：{token}"
+    assert "clone_key（默认不复制个人私钥，符合 ADR-0006）" in f4_src
+    assert 'record F408-git-ssh PASS' not in f4_src, "F408-git-ssh 不得在无实测时标为 PASS"
+
+
 def main() -> None:
     tmpdir = tempfile.mkdtemp(prefix="proxytool-f4-assert-")
     try:
         test_f407_counterexamples(tmpdir)
         test_f403_f404_counterexamples(tmpdir)
         test_f408_and_summary_semantics(tmpdir)
-        print("verify-f4-root.sh 假阳性反例与结果语义测试全部通过")
+        test_f4_contract_and_isolation_counterexamples(tmpdir)
+        print("verify-f4-root.sh 假阳性反例、契约同步与结果语义测试全部通过")
     finally:
         import shutil
 

@@ -13,8 +13,8 @@
 # 说明：
 # - 迁移前需已构建 proxytool-server 与 proxytool（默认取 target/release）。
 # - 旧数据目录保留不动；一致性备份位于 /var/backups/proxytool-<时间戳>（root 0700）。
-# - 11808 复用登录用户 SSH 私钥到 /var/lib/proxytool/backup/.ssh/clone_key（0600）。
-#   该密钥保留原 GitHub 账号权限，不是最小权限 Deploy key；备份目录不扩大私钥访问范围。
+# - 遵守 ADR-0006：不再默认复制登录用户个人 SSH 私钥；仅在显式传入 --login-key <只读 Deploy Key> 时
+#   才复制到 /var/lib/proxytool/backup/.ssh/clone_key（0600）。
 # - 迁移后新 TUN 服务默认不启用（disabled/inactive）；若旧 TUN 曾启用/运行会明确提示状态变化。
 set -euo pipefail
 
@@ -59,7 +59,7 @@ usage() {
   --sing-box <path>       sing-box 二进制（默认探测旧部署/登录用户路径）
   --login-user <user>     原 11808 登录用户（默认 SUDO_USER；dry-run 可由当前用户推断）
   --login-home <dir>      覆盖登录用户 home（主要用于隔离测试）
-  --login-key <path>      11808 复用的 SSH 私钥（默认 <home>/.ssh/id_ed25519）
+  --login-key <path>      可选：显式指定 backup 使用的单仓库只读 Deploy Key（不再默认复制个人私钥）
   --backup-dir <dir>      仅回滚时使用：从指定备份目录读取状态
   -h, --help              显示本帮助
 USAGE
@@ -593,6 +593,20 @@ read_unit_state_user() {
 	UNIT_PID="$(user_prop "$unit" MainPID)"
 }
 
+subs_need_ssh() {
+	python3 - "$1" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+if not isinstance(data, list):
+    raise SystemExit("subs.json 必须是数组")
+need = any(
+    isinstance(item, dict) and str(item.get("url", "")).strip().startswith("git+ssh://")
+    for item in data
+)
+raise SystemExit(0 if need else 1)
+PY
+}
+
 preflight() {
 	local st="" target
 	if [[ -f "$STATE_FILE" ]]; then
@@ -608,6 +622,7 @@ preflight() {
 
 	for target in "$MAIN_BASE" "$BACKUP_BASE" "$MAIN_BIN_DIR" "$BACKUP_BIN_DIR" \
 		"$RUN_ROOT/main" "$RUN_ROOT/backup" "$SERVER_UNIT_TEMPLATE" \
+		"$TMPFILES_DIR/proxytool-main.conf" "$TMPFILES_DIR/proxytool-backup.conf" \
 		"$SYSTEMD_UNIT_DIR/proxytool-server@main.service" \
 		"$SYSTEMD_UNIT_DIR/proxytool-server@backup.service" \
 		"$OLD_SYS_UNIT" "$OLD_PROXY_UNIT"; do
@@ -640,10 +655,13 @@ preflight() {
 	[[ -f "$OLD_USER_CONFIG_TOML" && ! -L "$OLD_USER_CONFIG_TOML" ]] || fail "旧用户配置不存在或非法：$OLD_USER_CONFIG_TOML"
 	[[ -f "$OLD_USER_SUBS" && ! -L "$OLD_USER_SUBS" ]] || fail "旧用户订阅清单不存在或非法：$OLD_USER_SUBS"
 	[[ -f "$OLD_USER_DB" && ! -L "$OLD_USER_DB" ]] || fail "旧用户数据库不存在或非法：$OLD_USER_DB"
-	[[ -d "$LOGIN_HOME/.ssh" && ! -L "$LOGIN_HOME/.ssh" ]] || fail "登录用户 SSH 目录不存在或非法：$LOGIN_HOME/.ssh"
-	local login_key="${LOGIN_KEY_ARG:-$LOGIN_HOME/.ssh/id_ed25519}"
-	[[ -f "$login_key" && ! -L "$login_key" ]] || fail "登录用户 SSH 私钥不存在或非法：$login_key"
-	[[ -f "$LOGIN_HOME/.ssh/known_hosts" && ! -L "$LOGIN_HOME/.ssh/known_hosts" ]] || fail "登录用户 known_hosts 不存在或非法：$LOGIN_HOME/.ssh/known_hosts"
+	if [[ -n "$LOGIN_KEY_ARG" ]]; then
+		[[ -f "$LOGIN_KEY_ARG" && ! -L "$LOGIN_KEY_ARG" ]] || fail "--login-key 指定的密钥不存在或非法：$LOGIN_KEY_ARG"
+		[[ -f "$LOGIN_HOME/.ssh/known_hosts" && ! -L "$LOGIN_HOME/.ssh/known_hosts" ]] ||
+			fail "显式指定 --login-key 时需要登录用户 known_hosts：$LOGIN_HOME/.ssh/known_hosts"
+	elif subs_need_ssh "$OLD_USER_SUBS"; then
+		fail "检测到 backup 旧订阅含 git+ssh://，但按 ADR-0006 不再默认复制登录用户个人 SSH 私钥；请先完成 P0-02 改用 Raw HTTP / GitHub API，或显式通过 --login-key <单仓库只读 Deploy Key> 指定密钥"
+	fi
 
 	read_unit_state_system proxytool-server.service
 	OLD_SYS_SERVER_LOAD="$UNIT_LOAD"
@@ -723,9 +741,12 @@ preflight_dry_run() {
 	echo "将迁移为："
 	echo "  - $MAIN_UNIT：/var/lib/proxytool/main（SQLite v5 单一配置真源，导入原 config.toml/subs.json），持久 Proxy default :10808（enabled）"
 	echo "  - $BACKUP_UNIT：/var/lib/proxytool/backup（SQLite v5 单一配置真源，导入原 config.toml/subs.json），持久 Proxy default :11808（enabled）"
-	local login_key="${LOGIN_KEY_ARG:-$LOGIN_HOME/.ssh/id_ed25519}"
-	echo "  - 11808 SSH：复用 $login_key -> $BACKUP_SSH/clone_key（0600，保留原账号权限，非最小权限）"
-	echo "  - 生成 $BACKUP_SSH/config（仅指向 clone_key，不复制登录用户自定义 Host）"
+	if [[ -n "$LOGIN_KEY_ARG" ]]; then
+		echo "  - 11808 SSH：显式复制 $LOGIN_KEY_ARG -> $BACKUP_SSH/clone_key（0600，请确认其为单仓库只读 Deploy Key）"
+		echo "  - 生成 $BACKUP_SSH/config（仅指向 clone_key，不复制登录用户自定义 Host）"
+	else
+		echo "  - 11808 SSH：未指定 --login-key，不复制登录用户个人 SSH 私钥（符合 ADR-0006）"
+	fi
 	echo "  - 新 TUN：install-tun.sh --port 10808 --no-start（disabled/inactive；旧 TUN active=${OLD_TUN_ACTIVE_STATE}）"
 	echo "  - 校验两个 Server 的 socket 权限、RPC 与数据目录隔离，并以 proxy list 验证 default 期望状态"
 	echo "失败将自动回滚；成功后可用 --rollback --backup-dir <dir> 回滚。"
@@ -1010,8 +1031,6 @@ backup_one_deployment() {
 }
 
 backup_old_tun_and_ssh() {
-	local login_key="${LOGIN_KEY_ARG:-$LOGIN_HOME/.ssh/id_ed25519}"
-
 	echo "== 备份旧 /etc/proxytool 与 TUN 二进制 =="
 	if path_exists "$TUN_CONFIG_DIR"; then
 		local rel
@@ -1033,22 +1052,22 @@ backup_old_tun_and_ssh() {
 		find "$BACKUP_DIR/ssh/old-system" -type d -exec chmod 0700 {} +
 		find "$BACKUP_DIR/ssh/old-system" -type f -exec chmod 0600 {} +
 	fi
-	install -d -o root -g root -m 0700 "$BACKUP_DIR/ssh/login"
-	local name
-	name="$(basename "$login_key")"
-	install -o root -g root -m 0600 "$login_key" "$BACKUP_DIR/ssh/login/$name" ||
-		fail "备份登录用户 SSH 私钥失败：$login_key"
-	if [[ -f "$LOGIN_HOME/.ssh/known_hosts" ]]; then
-		install -o root -g root -m 0600 "$LOGIN_HOME/.ssh/known_hosts" "$BACKUP_DIR/ssh/login/known_hosts"
-	fi
-	if [[ -f "$LOGIN_HOME/.ssh/config" ]]; then
-		install -o root -g root -m 0600 "$LOGIN_HOME/.ssh/config" "$BACKUP_DIR/ssh/login/config"
+	if [[ -n "$LOGIN_KEY_ARG" ]]; then
+		install -d -o root -g root -m 0700 "$BACKUP_DIR/ssh/login"
+		local name
+		name="$(basename "$LOGIN_KEY_ARG")"
+		install -o root -g root -m 0600 "$LOGIN_KEY_ARG" "$BACKUP_DIR/ssh/login/$name" ||
+			fail "备份显式指定的 SSH 密钥失败：$LOGIN_KEY_ARG"
+		if [[ -f "$LOGIN_HOME/.ssh/known_hosts" ]]; then
+			install -o root -g root -m 0600 "$LOGIN_HOME/.ssh/known_hosts" "$BACKUP_DIR/ssh/login/known_hosts"
+		fi
+	else
+		echo "提示：未指定 --login-key，不备份也不复制登录用户个人 SSH 私钥（符合 ADR-0006）"
 	fi
 }
 
 # 保存所有需要回滚的元数据/状态。
 record_initial_state() {
-	local login_key="${LOGIN_KEY_ARG:-$LOGIN_HOME/.ssh/id_ed25519}"
 	state_set status str "migrating"
 	state_set backup_dir str "$BACKUP_DIR"
 	state_set backup_complete bool "false"
@@ -1056,7 +1075,7 @@ record_initial_state() {
 	state_set login_home str "$LOGIN_HOME"
 	state_set login_uid int "$LOGIN_UID"
 	state_set login_gid int "$LOGIN_GID"
-	state_set login_key str "$login_key"
+	state_set login_key str "${LOGIN_KEY_ARG:-}"
 
 	state_set old_sys_server_enabled bool "$([[ "$OLD_SYS_SERVER_FILE_STATE" == enabled ]] && echo true || echo false)"
 	state_set old_sys_server_active bool "$([[ "$OLD_SYS_SERVER_ACTIVE_STATE" == active ]] && echo true || echo false)"
@@ -1214,7 +1233,7 @@ print(json.dumps(patch, ensure_ascii=False))
 PY
 )" || fail "$server 解析旧 config.toml 失败"
 	if [[ "$patch_json" != "{}" ]]; then
-		run_new_cli "$server" settings set --json "$patch_json" ||
+		run_new_cli_as_login "$server" settings set --json "$patch_json" ||
 			fail "$server 导入旧 config.toml 到 settings 失败"
 	fi
 	local subs_lines
@@ -1237,7 +1256,7 @@ PY
 		echo "提示：$server 迁移订阅定义时旧 subs.updated_at 将重置为 NULL（仅影响刷新调度，不影响已保留节点）"
 		while IFS=$'\t' read -r name url; do
 			[[ -n "$name" ]] || continue
-			run_new_cli "$server" sub add "$name" "$url" ||
+			run_new_cli_as_login "$server" sub add "$name" "$url" ||
 				fail "$server 导入订阅 $name 失败（若为非 github.com 的 git+ssh 主机，请先在 unit 中配置 PROXYTOOL_ALLOWED_GIT_HOSTS）"
 		done <<<"$subs_lines"
 	fi
@@ -1289,8 +1308,12 @@ PY
 }
 
 copy_backup_ssh() {
-	echo "== 准备 backup SSH 目录（clone_key + 受管 config，不复制个人 Host 配置） =="
-	local login_key="${LOGIN_KEY_ARG:-$LOGIN_HOME/.ssh/id_ed25519}"
+	if [[ -z "$LOGIN_KEY_ARG" ]]; then
+		echo "== 跳过 backup SSH 私钥复制（未指定 --login-key，符合 ADR-0006） =="
+		return 0
+	fi
+	echo "== 准备 backup SSH 目录（显式密钥 -> clone_key + 受管 config，不复制个人 Host 配置） =="
+	local login_key="$LOGIN_KEY_ARG"
 	[[ -d "$BACKUP_SSH" && ! -L "$BACKUP_SSH" ]] || fail "backup SSH 目录不存在或非法：$BACKUP_SSH"
 	install -o "$BACKUP_USER" -g "$BACKUP_GROUP" -m 0600 "$LOGIN_HOME/.ssh/known_hosts" "$BACKUP_SSH/known_hosts" ||
 		fail "复制 known_hosts 到 backup 失败"
@@ -1369,10 +1392,6 @@ verify_new_db_matches_backup() {
 		fail "$server 迁移后 SQLite v5 业务语义校验失败"
 }
 
-run_new_cli() {
-	run_new_cli_as_login "$@"
-}
-
 run_new_cli_as_login() {
 	local server="$1"
 	shift
@@ -1405,9 +1424,9 @@ verify_proxy_default() {
 	local server="$1" port="$2"
 	local list_file="$WORKDIR/proxy-list-$server.json"
 	local settings_file="$WORKDIR/settings-$server.json"
-	run_new_cli "$server" proxy list --json >"$list_file" ||
+	run_new_cli_as_login "$server" proxy list --json >"$list_file" ||
 		fail "读取 $server proxy list --json 失败"
-	run_new_cli "$server" settings get >"$settings_file" ||
+	run_new_cli_as_login "$server" settings get >"$settings_file" ||
 		fail "读取 $server settings get 失败"
 	python3 - "$list_file" "$settings_file" "$server" "$port" <<'PY' || fail "$server default Proxy 校验失败"
 import json, sys
@@ -1441,15 +1460,19 @@ PY
 
 verify_ssh_credentials() {
 	echo "== 校验目标 UID 对 SSH 凭据的可读性与可用性 =="
-	runuser -u "$BACKUP_USER" -- test -r "$BACKUP_SSH/known_hosts" ||
-		fail "backup 用户无法读取 $BACKUP_SSH/known_hosts"
-	runuser -u "$BACKUP_USER" -- test -r "$BACKUP_SSH/clone_key" ||
-		fail "backup 用户无法读取 $BACKUP_SSH/clone_key"
-	if command -v ssh-keygen >/dev/null 2>&1; then
-		runuser -u "$BACKUP_USER" -- ssh-keygen -y -P "" -f "$BACKUP_SSH/clone_key" >/dev/null ||
-			fail "backup clone_key 无法在非交互（无口令）模式下由 $BACKUP_USER 解析使用"
+	if [[ -n "$LOGIN_KEY_ARG" || -e "$BACKUP_SSH/clone_key" ]]; then
+		runuser -u "$BACKUP_USER" -- test -r "$BACKUP_SSH/known_hosts" ||
+			fail "backup 用户无法读取 $BACKUP_SSH/known_hosts"
+		runuser -u "$BACKUP_USER" -- test -r "$BACKUP_SSH/clone_key" ||
+			fail "backup 用户无法读取 $BACKUP_SSH/clone_key"
+		if command -v ssh-keygen >/dev/null 2>&1; then
+			runuser -u "$BACKUP_USER" -- ssh-keygen -y -P "" -f "$BACKUP_SSH/clone_key" >/dev/null ||
+				fail "backup clone_key 无法在非交互（无口令）模式下由 $BACKUP_USER 解析使用"
+		else
+			warn "缺少 ssh-keygen，跳过 clone_key 非交互可用性解析检查"
+		fi
 	else
-		warn "缺少 ssh-keygen，跳过 clone_key 非交互可用性解析检查"
+		echo "backup 未配置 clone_key（未默认复制登录用户个人 SSH 私钥，符合 ADR-0006）"
 	fi
 	if [[ -f "$MAIN_SSH/known_hosts" ]]; then
 		runuser -u "$MAIN_USER" -- test -r "$MAIN_SSH/known_hosts" ||
@@ -1461,9 +1484,9 @@ create_and_enable_default_proxy() {
 	local server="$1" port="$2"
 	echo "== 创建并启用 $server 持久 Proxy default（:$port） =="
 	run_cli_tolerate_committed_fail "创建 $server default Proxy" \
-		run_new_cli "$server" proxy create default --port "$port"
+		run_new_cli_as_login "$server" proxy create default --port "$port"
 	run_cli_tolerate_committed_fail "启用 $server default Proxy" \
-		run_new_cli "$server" proxy enable default
+		run_new_cli_as_login "$server" proxy enable default
 	verify_proxy_default "$server" "$port"
 }
 
@@ -1599,13 +1622,11 @@ verify_old_data_unchanged() {
 	if [[ -d "$BACKUP_DIR/ssh/old-system" ]]; then
 		verify_tree_equal "$OLD_SYS_SSH" "$BACKUP_DIR/ssh/old-system" "旧系统 SSH"
 	fi
-	local login_key="${LOGIN_KEY_ARG:-$LOGIN_HOME/.ssh/id_ed25519}"
-	local key_name
-	key_name="$(basename "$login_key")"
-	verify_file_unchanged "$login_key" "$BACKUP_DIR/ssh/login/$key_name" "登录用户 SSH 私钥"
-	verify_file_unchanged "$LOGIN_HOME/.ssh/known_hosts" "$BACKUP_DIR/ssh/login/known_hosts" "登录用户 known_hosts"
-	if [[ -f "$LOGIN_HOME/.ssh/config" ]]; then
-		verify_file_unchanged "$LOGIN_HOME/.ssh/config" "$BACKUP_DIR/ssh/login/config" "登录用户 SSH config"
+	if [[ -n "$LOGIN_KEY_ARG" ]]; then
+		local key_name
+		key_name="$(basename "$LOGIN_KEY_ARG")"
+		verify_file_unchanged "$LOGIN_KEY_ARG" "$BACKUP_DIR/ssh/login/$key_name" "显式指定的 SSH 密钥"
+		verify_file_unchanged "$LOGIN_HOME/.ssh/known_hosts" "$BACKUP_DIR/ssh/login/known_hosts" "登录用户 known_hosts"
 	fi
 }
 
@@ -1714,7 +1735,11 @@ do_migrate() {
 		echo "注意：旧 TUN 迁移前状态 enabled=$(state_get old_tun_enabled) active=$(state_get old_tun_active)；迁移后 TUN 为 disabled/inactive。" >&2
 		echo "      如需恢复 TUN 运行：sudo systemctl enable --now $TUN_UNIT_NAME" >&2
 	fi
-	echo "11808 SSH：复用登录用户私钥副本 $BACKUP_SSH/clone_key（0600）；保留原账号权限，非最小权限 Deploy key。"
+	if [[ -n "$LOGIN_KEY_ARG" ]]; then
+		echo "11808 SSH：已复制显式指定的密钥 $LOGIN_KEY_ARG -> $BACKUP_SSH/clone_key（0600）；请确认其为单仓库只读 Deploy Key。"
+	else
+		echo "11808 SSH：未复制登录用户个人 SSH 私钥（符合 ADR-0006）。"
+	fi
 	echo "注意：迁移完整性仅证明历史节点数据未丢失，不能证明旧测量符合 ADR-0005 新口径。"
 	echo "      验收后请执行 proxytool --server main probe 与 proxytool --server backup probe 重新验证。"
 	echo "手动回滚：sudo $0 --rollback --backup-dir $BACKUP_DIR"
@@ -2035,29 +2060,20 @@ rollback_verify_old_data() {
 	fi
 	local login_key key_name
 	login_key="$(state_get login_key)"
-	key_name="$(basename "$login_key")"
-	for item in \
-		"$login_key|$BACKUP_DIR/ssh/login/$key_name|登录用户 SSH 私钥" \
-		"$LOGIN_HOME/.ssh/known_hosts|$BACKUP_DIR/ssh/login/known_hosts|登录用户 known_hosts"; do
-		IFS='|' read -r live saved label <<<"$item"
-		if [[ ! -f "$live" || ! -f "$saved" ]] ||
-			! live_hash="$(sha256_of "$live" 2>/dev/null)" ||
-			! saved_hash="$(sha256_of "$saved" 2>/dev/null)" ||
-			[[ "$live_hash" != "$saved_hash" ]]; then
-			rb_fail "$label 与备份不一致"
-			ok=1
-		fi
-	done
-	if [[ -f "$LOGIN_HOME/.ssh/config" ]]; then
-		live="$LOGIN_HOME/.ssh/config"
-		saved="$BACKUP_DIR/ssh/login/config"
-		if [[ ! -f "$saved" ]] ||
-			! live_hash="$(sha256_of "$live" 2>/dev/null)" ||
-			! saved_hash="$(sha256_of "$saved" 2>/dev/null)" ||
-			[[ "$live_hash" != "$saved_hash" ]]; then
-			rb_fail "登录用户 SSH config 与备份不一致"
-			ok=1
-		fi
+	if [[ -n "$login_key" ]]; then
+		key_name="$(basename "$login_key")"
+		for item in \
+			"$login_key|$BACKUP_DIR/ssh/login/$key_name|显式指定的 SSH 密钥" \
+			"$LOGIN_HOME/.ssh/known_hosts|$BACKUP_DIR/ssh/login/known_hosts|登录用户 known_hosts"; do
+			IFS='|' read -r live saved label <<<"$item"
+			if [[ ! -f "$live" || ! -f "$saved" ]] ||
+				! live_hash="$(sha256_of "$live" 2>/dev/null)" ||
+				! saved_hash="$(sha256_of "$saved" 2>/dev/null)" ||
+				[[ "$live_hash" != "$saved_hash" ]]; then
+				rb_fail "$label 与备份不一致"
+				ok=1
+			fi
+		done
 	fi
 	return $ok
 }

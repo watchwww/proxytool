@@ -50,8 +50,8 @@
 | 编号 | 工作内容 | 放行条件 |
 | --- | --- | --- |
 | P0-01 | 目标宿主机只读预检 | 内核特性（`ip -6 rule`、nftables 模块）、路由、端口及旧服务状态明确 |
-| P0-02 | 确定订阅访问方式 | 在目标宿主机实测实际订阅仓库：Raw HTTP 稳定则用 HTTP；Raw 不可用但 GitHub API 可用则评估 API（需在 `sub.rs` 补 `Accept: application/vnd.github.raw+json`）；仅 SSH 可用则改用单仓库只读 Deploy Key；若全部公开仓库 HTTP 可用，则删除部署脚本自动复制个人私钥逻辑并清理私钥副本 |
-| P0-03 | 执行正式迁移，暂不启用 TUN | 双部署、RPC、订阅、权限隔离（含非授权 UID 实际尝试 RPC 被拒绝）正常 |
+| P0-02 | 确定订阅访问方式 | 必须以目标 Server UID 在实际 systemd 沙箱及实际订阅更新路径下按顺序实测：无凭据 Raw HTTP → GitHub API（需核对是否补 `Accept: application/vnd.github.raw+json`）→ 单仓库只读 Deploy Key；前两者可用则彻底删除脚本中的私钥复制逻辑。**完成前不放行 `P0-03`** |
+| P0-03 | 执行正式迁移，暂不启用 TUN | 仅在 `P0-02` 定案后放行；双部署、RPC、订阅、权限隔离（含非授权 UID 实际尝试 RPC 被拒绝）正常，且不默认复制个人 SSH 私钥 |
 | P0-04 | 按 ADR-0005 重测节点 | 执行 `proxytool --server main probe` 与 `proxytool --server backup probe`，确认 `main`/`backup` 均具备实际代理能力 |
 | P0-05 | 启用默认 TUN | 默认双栈 + `auto_redirect: true` 正常启动；TCP/UDP 实际分流正确；`exclude_uid` 对业务代理进程有效且无环路；WARP、Proton VPN 在实际运行组合下正常工作；TUN 停止/重启/异常退出后无残留路由及 nftables 规则；TUN 启动失败不影响独立业务代理服务 |
 | P0-06 | 宿主机重启及生命周期验证 | 整机重启后 `tmpfiles.d` 在服务启动前正确创建 `/run/proxytool/<server>`（属主/属组/`2750` 一致），服务恢复正常，无权限、路由及进程残留问题 |

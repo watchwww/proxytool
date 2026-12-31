@@ -247,6 +247,8 @@ new_paths = [
     "/usr/local/libexec/proxytool/backup",
     "/run/proxytool/main",
     "/run/proxytool/backup",
+    "/etc/tmpfiles.d/proxytool-main.conf",
+    "/etc/tmpfiles.d/proxytool-backup.conf",
     "/etc/systemd/system/proxytool-server@.service",
     "/etc/systemd/system/proxytool-server@main.service",
     "/etc/systemd/system/proxytool-server@backup.service",
@@ -511,6 +513,143 @@ if not skip_socks:
 PY
 }
 
+f4_assert_tmpfiles_and_rundir() {
+	local server="$1" run_dir="$2" tmpfiles_conf="$3" want_user="$4" want_group="$5" rule_path="${6:-/run/proxytool/$server}"
+	python3 - "$run_dir" "$tmpfiles_conf" "$want_user" "$want_group" "$rule_path" <<'PY'
+import grp, os, pwd, stat, sys
+
+run_dir, conf_path, want_user, want_group, rule_path = sys.argv[1:6]
+if not os.path.exists(conf_path) or os.path.islink(conf_path) or not os.path.isfile(conf_path):
+    raise SystemExit(f"tmpfiles.d 配置缺失或非法（符号链接/非常规文件）：{conf_path}")
+with open(conf_path, encoding="utf-8", errors="replace") as fh:
+    lines = [line.strip() for line in fh if line.strip() and not line.strip().startswith("#")]
+want_line = f"d {rule_path} 2750 {want_user} {want_group} -"
+if want_line not in lines:
+    raise SystemExit(f"tmpfiles.d 缺少预期规则 {want_line!r}，实际内容：{lines!r}")
+
+try:
+    st = os.lstat(run_dir)
+except OSError as exc:
+    raise SystemExit(f"运行目录不可访问 {run_dir}：{exc}")
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    raise SystemExit(f"运行目录必须是真实目录（非符号链接）：{run_dir}")
+mode = stat.S_IMODE(st.st_mode)
+if mode != 0o2750:
+    raise SystemExit(f"运行目录权限异常：{run_dir} mode={oct(mode)}，预期 0o2750")
+got_user = pwd.getpwuid(st.st_uid).pw_name
+got_group = grp.getgrgid(st.st_gid).gr_name
+if got_user != want_user or got_group != want_group:
+    raise SystemExit(
+        f"运行目录属主/属组异常：{run_dir} {got_user}:{got_group}，预期 {want_user}:{want_group}"
+    )
+PY
+}
+
+f4_assert_server_sandbox() {
+	local main_pid="$1" unit_props="$2" proc_root="${3:-/proc}"
+	python3 - "$main_pid" "$unit_props" "$proc_root" <<'PY'
+import os, sys
+
+pid, props_raw, proc_root = sys.argv[1:4]
+if not pid.isdigit() or int(pid) <= 0:
+    raise SystemExit(f"Server MainPID 非法：{pid!r}")
+status_path = os.path.join(proc_root, pid, "status")
+try:
+    with open(status_path, encoding="utf-8", errors="replace") as fh:
+        status_raw = fh.read()
+except OSError as exc:
+    raise SystemExit(f"读取 {status_path} 失败：{exc}")
+
+caps = {}
+for line in status_raw.splitlines():
+    if ":" not in line:
+        continue
+    k, v = line.split(":", 1)
+    if k in ("CapInh", "CapPrm", "CapEff", "CapAmb"):
+        caps[k] = v.strip().lower()
+for k in ("CapInh", "CapPrm", "CapEff", "CapAmb"):
+    val = caps.get(k)
+    if val != "0000000000000000":
+        raise SystemExit(f"Server 进程 {pid} 存在非预期 capability：{k}={val!r}")
+
+props = {}
+for line in props_raw.splitlines():
+    if "=" in line:
+        k, v = line.split("=", 1)
+        props[k.strip()] = v.strip()
+
+if props.get("NoNewPrivileges") != "yes":
+    raise SystemExit(f"NoNewPrivileges={props.get('NoNewPrivileges')!r}，预期 'yes'")
+if props.get("UMask") != "0077":
+    raise SystemExit(f"UMask={props.get('UMask')!r}，预期 '0077'")
+families = set(props.get("RestrictAddressFamilies", "").split())
+required = {"AF_UNIX", "AF_INET", "AF_INET6", "AF_NETLINK"}
+missing = sorted(required - families)
+if missing:
+    raise SystemExit(f"RestrictAddressFamilies 缺少 {missing}，实际：{sorted(families)}")
+PY
+}
+
+f4_assert_unauthorized_access_denied() {
+	local sock_path="$1" db_path="$2" label="$3" as_user="${4:-}"
+	local py='
+import json, socket, sys
+
+sock_path, db_path, label = sys.argv[1:4]
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.settimeout(2.0)
+try:
+    try:
+        sock.connect(sock_path)
+    except PermissionError:
+        pass
+    else:
+        # 连接若意外成功，继续发起真实 hello RPC 并明确报错拒绝。
+        req = json.dumps({"id": 1, "method": "hello", "params": {"protocol_version": 1}}) + "\n"
+        try:
+            sock.sendall(req.encode())
+            resp = sock.recv(4096).decode("utf-8", errors="replace").strip()
+        except OSError as exc:
+            resp = f"<send/recv 异常：{exc}>"
+        raise SystemExit(f"{label} 不应连上 {sock_path}（实际连接成功，RPC 响应：{resp!r}）")
+finally:
+    sock.close()
+
+try:
+    with open(db_path, "rb"):
+        pass
+except PermissionError:
+    pass
+else:
+    raise SystemExit(f"{label} 不应读取 {db_path}")
+'
+	if [[ -n "$as_user" ]]; then
+		runuser -u "$as_user" -- python3 -c "$py" "$sock_path" "$db_path" "$label"
+	else
+		python3 -c "$py" "$sock_path" "$db_path" "$label"
+	fi
+}
+
+f4_assert_user_isolated_from_groups() {
+	local user="$1"
+	shift
+	python3 - "$user" "$@" <<'PY'
+import grp, os, pwd, sys
+
+user = sys.argv[1]
+forbidden = sys.argv[2:]
+pw = pwd.getpwnam(user)
+user_gids = set(os.getgrouplist(user, pw.pw_gid))
+for gname in forbidden:
+    try:
+        gr = grp.getgrnam(gname)
+    except KeyError:
+        continue
+    if gr.gr_gid in user_gids or user in gr.gr_mem:
+        raise SystemExit(f"非授权测试用户 {user} 不得属于组 {gname}")
+PY
+}
+
 f4_assert_sub_node_in_db() {
 	local db_path="$1" sub_name="$2" want_addr="$3" want_port="$4" forbid_addr="$5" list_json="$6"
 	python3 - "$db_path" "$sub_name" "$want_addr" "$want_port" "$forbid_addr" "$list_json" <<'PY'
@@ -664,8 +803,8 @@ main() {
 	)
 
 	# 确认不会误触真实旧环境之外的已有独立部署
-	if [[ -e /var/lib/proxytool/main || -e /var/lib/proxytool/backup ]]; then
-		echo "错误：测试机已存在 /var/lib/proxytool/{main,backup}，请先使用干净 VM 快照运行" >&2
+	if [[ -e /var/lib/proxytool/main || -e /var/lib/proxytool/backup || -e /etc/tmpfiles.d/proxytool-main.conf || -e /etc/tmpfiles.d/proxytool-backup.conf || -L /etc/tmpfiles.d/proxytool-main.conf || -L /etc/tmpfiles.d/proxytool-backup.conf ]]; then
+		echo "错误：测试机已存在 /var/lib/proxytool/{main,backup} 或 /etc/tmpfiles.d/proxytool-{main,backup}.conf，请先使用干净 VM 快照运行" >&2
 		exit 1
 	fi
 
@@ -707,6 +846,18 @@ main() {
 	fi
 	rm -rf /var/lib/proxytool/main
 
+	# F409c：已有 tmpfiles.d 配置时明确拒绝，且不覆盖原有哨兵文件
+	printf '# sentinel-tmpfiles\n' >/etc/tmpfiles.d/proxytool-main.conf
+	if ! run_case_log F409c bash "$MIGRATE_SH" "${MIGRATE_ARGS[@]}" &&
+		grep -q "目标路径已存在，拒绝覆盖" "$OUT_DIR/F409c.log" &&
+		grep -q "proxytool-main.conf" "$OUT_DIR/F409c.log" &&
+		[[ "$(cat /etc/tmpfiles.d/proxytool-main.conf 2>/dev/null)" == "# sentinel-tmpfiles" ]]; then
+		record F409c PASS "已有 tmpfiles.d 配置拒绝迁移且未损坏哨兵文件"
+	else
+		record F409c FAIL "详见 $OUT_DIR/F409c.log"
+	fi
+	rm -f /etc/tmpfiles.d/proxytool-main.conf
+
 	# F403：向旧 subs.json 临时注入未授权主机，触发部分导入失败并自动回滚
 	ORIG_SYS_SUBS_BAK="$OUT_DIR/old-sys-subs.json.bak"
 	cp -a "$OLD_SYS_SUBS" "$ORIG_SYS_SUBS_BAK"
@@ -736,7 +887,7 @@ PY
 		record F403 FAIL "详见 $OUT_DIR/F403.log"
 	fi
 
-	# F402：完整迁移
+	# F402：完整迁移（含 tmpfiles.d、运行目录 2750、零 capability 与沙箱地址族契约）
 	BACKUP_DIR=""
 	if run_case_log F402 bash "$MIGRATE_SH" "${MIGRATE_ARGS[@]}" &&
 		[[ "$(systemctl is-active proxytool-server@main.service)" == "active" ]] &&
@@ -748,9 +899,20 @@ for p in ("/var/lib/proxytool/main/data/state.db", "/var/lib/proxytool/backup/da
     v = c.execute("PRAGMA user_version").fetchone()[0]
     c.close()
     assert v == 5, (p, v)
-' >>"$OUT_DIR/F402.log" 2>&1; then
+' >>"$OUT_DIR/F402.log" 2>&1 &&
+		bash -c '
+set -euo pipefail
+source "$1"
+for server in main backup; do
+    f4_assert_tmpfiles_and_rundir "$server" "/run/proxytool/$server" "/etc/tmpfiles.d/proxytool-$server.conf" "proxytool-$server" "proxytool-client"
+    unit="proxytool-server@$server.service"
+    pid="$(systemctl show "$unit" -p MainPID --value)"
+    props="$(systemctl show "$unit" -p RestrictAddressFamilies -p NoNewPrivileges -p UMask)"
+    f4_assert_server_sandbox "$pid" "$props"
+done
+' _ "$SCRIPT_SELF" >>"$OUT_DIR/F402.log" 2>&1; then
 		BACKUP_DIR="$(python3 -c 'import json; print(json.load(open("/var/lib/proxytool-migration/independent.json"))["backup_dir"])')"
-		record F402 PASS "完整迁移通过，main/backup active 且 DB 为 v5，backup_dir=$BACKUP_DIR"
+		record F402 PASS "完整迁移通过，main/backup active、DB 为 v5，且 tmpfiles.d/2750/零 capability/沙箱属性均符合契约，backup_dir=$BACKUP_DIR"
 	else
 		record F402 FAIL "详见 $OUT_DIR/F402.log"
 		write_summary
@@ -767,39 +929,36 @@ for p in ("/var/lib/proxytool/main/data/state.db", "/var/lib/proxytool/backup/da
 		record F409b FAIL "详见 $OUT_DIR/F409b.log"
 	fi
 
-	# F405：跨部署权限隔离
+	# F405：跨部署权限隔离、运行目录 2750 与非授权 UID 实际 RPC 拒绝
 	if run_case_log F405 bash -c '
 set -euo pipefail
-runuser -u proxytool-main -- python3 -c "
-import socket
-s = socket.socket(socket.AF_UNIX)
-try: s.connect(\"/run/proxytool/backup/server.sock\")
-except PermissionError: pass
-else: raise SystemExit(\"proxytool-main 不应连上 backup socket\")
-try: open(\"/var/lib/proxytool/backup/data/state.db\", \"rb\")
-except PermissionError: pass
-else: raise SystemExit(\"proxytool-main 不应读取 backup db\")
-"
-runuser -u proxytool-backup -- python3 -c "
-import socket
-s = socket.socket(socket.AF_UNIX)
-try: s.connect(\"/run/proxytool/main/server.sock\")
-except PermissionError: pass
-else: raise SystemExit(\"proxytool-backup 不应连上 main socket\")
-try: open(\"/var/lib/proxytool/main/data/state.db\", \"rb\")
-except PermissionError: pass
-else: raise SystemExit(\"proxytool-backup 不应读取 main db\")
-"
-runuser -u "'"$LOGIN_USER"'" -- env HOME="'"$LOGIN_HOME"'" /usr/local/bin/proxytool --server main status >/dev/null
-runuser -u "'"$LOGIN_USER"'" -- env HOME="'"$LOGIN_HOME"'" /usr/local/bin/proxytool --server backup status >/dev/null
-runuser -u "'"$LOGIN_USER"'" -- python3 -c "
+source "$1"
+LOGIN_USER="$2"
+LOGIN_HOME="$3"
+
+for server in main backup; do
+    f4_assert_tmpfiles_and_rundir "$server" "/run/proxytool/$server" "/etc/tmpfiles.d/proxytool-$server.conf" "proxytool-$server" "proxytool-client"
+done
+f4_assert_user_isolated_from_groups proxytool-main proxytool-client proxytool-backup
+f4_assert_user_isolated_from_groups proxytool-backup proxytool-client proxytool-main
+f4_assert_user_isolated_from_groups nobody proxytool-client proxytool-main proxytool-backup
+
+f4_assert_unauthorized_access_denied /run/proxytool/backup/server.sock /var/lib/proxytool/backup/data/state.db proxytool-main proxytool-main
+f4_assert_unauthorized_access_denied /run/proxytool/main/server.sock /var/lib/proxytool/main/data/state.db proxytool-backup proxytool-backup
+for server in main backup; do
+    f4_assert_unauthorized_access_denied "/run/proxytool/$server/server.sock" "/var/lib/proxytool/$server/data/state.db" "nobody->$server" nobody
+done
+
+runuser -u "$LOGIN_USER" -- env HOME="$LOGIN_HOME" /usr/local/bin/proxytool --server main status >/dev/null
+runuser -u "$LOGIN_USER" -- env HOME="$LOGIN_HOME" /usr/local/bin/proxytool --server backup status >/dev/null
+runuser -u "$LOGIN_USER" -- python3 -c "
 for d in (\"/var/lib/proxytool/main/data\", \"/var/lib/proxytool/backup/data\"):
     try: open(d + \"/state.db\", \"rb\")
     except PermissionError: pass
     else: raise SystemExit(\"普通成员不应读取 \" + d + \"/state.db\")
 "
-'; then
-		record F405 PASS "跨部署 Socket/数据隔离与普通成员免 sudo RPC 均通过"
+' _ "$SCRIPT_SELF" "$LOGIN_USER" "$LOGIN_HOME"; then
+		record F405 PASS "运行目录 2750、跨部署隔离、非授权 UID（nobody）RPC 拒绝与普通成员免 sudo RPC 均通过"
 	else
 		record F405 FAIL "详见 $OUT_DIR/F405.log"
 	fi
@@ -860,9 +1019,11 @@ trap - EXIT
 	wait "$HTTP_PID" >/dev/null 2>&1 || true
 	HTTP_PID=""
 
-	# F408-git-ssh：本地 HTTP 刷新不代表 git+ssh 通过；无外网环境明确标记 NOT_TESTED
-	if run_case_log F408-git-ssh runuser -u proxytool-backup -- ssh-keygen -y -P "" -f /var/lib/proxytool/backup/.ssh/clone_key; then
-		record F408-git-ssh NOT_TESTED "仅验证 backup clone_key 非交互可读；无外网未执行真实 git+ssh 订阅刷新，不得视为 PASS"
+	# F408-git-ssh：默认不再复制个人 SSH 私钥；本地 HTTP 刷新不代表 git+ssh 通过，无外网环境明确标记 NOT_TESTED
+	if [[ ! -e /var/lib/proxytool/backup/.ssh/clone_key ]]; then
+		record F408-git-ssh NOT_TESTED "未配置 backup clone_key（默认不复制个人私钥，符合 ADR-0006）；无外网未执行真实 git+ssh 订阅刷新，不得视为 PASS"
+	elif run_case_log F408-git-ssh runuser -u proxytool-backup -- ssh-keygen -y -P "" -f /var/lib/proxytool/backup/.ssh/clone_key; then
+		record F408-git-ssh NOT_TESTED "仅验证显式 clone_key 非交互可读；无外网未执行真实 git+ssh 订阅刷新，不得视为 PASS"
 	else
 		record F408-git-ssh FAIL "backup clone_key 不可非交互读取，详见 $OUT_DIR/F408-git-ssh.log"
 	fi

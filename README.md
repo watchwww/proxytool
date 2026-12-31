@@ -101,7 +101,7 @@ sudo deploy/scripts/migrate-systemd.sh
 sudo deploy/scripts/migrate-systemd.sh --rollback --backup-dir /var/backups/proxytool-<ts>
 ```
 
-> 说明：11808（`backup`）迁移默认复用登录用户 SSH 私钥副本到 `/var/lib/proxytool/backup/.ssh/clone_key`（`0600`），保留原账号权限，并非最小权限 Deploy key；备份目录为 root `0700` 独占。公开仓库建议优先验证匿名 GitHub API / `raw.githubusercontent.com` 或单仓库只读 Deploy Key 以淘汰个人私钥。
+> 说明：按 ADR-0006，正式迁移不再默认复制登录用户个人 SSH 私钥。若旧 `backup` 订阅含 `git+ssh://`，必须先完成 `P0-02`（优先验证无凭据 Raw HTTP / GitHub API），或显式传入 `--login-key <单仓库只读 Deploy Key>`；备份目录为 root `0700` 独占。
 
 ## agy 代理与登录诊断
 

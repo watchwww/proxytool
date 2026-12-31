@@ -221,6 +221,7 @@ CREATED_USER=0
 CREATED_BASE=0
 CREATED_BIN_DIR=0
 CREATED_RUN_DIR=0
+OLD_RUN_DIR_META=""
 TMPFILES_EXISTED=0
 UNIT_EXISTED=0
 SERVER_BIN_EXISTED=0
@@ -237,11 +238,19 @@ return_rollback() {
 	"$SYSTEMCTL" disable "$UNIT_INSTANCE" >/dev/null 2>&1 || true
 	if ((TMPFILES_EXISTED)); then
 		install -o root -g root -m 0644 "$WORKDIR/old.tmpfiles.conf" "$TMPFILES_CONF"
+		if [[ -z "$ROOT" ]] && command -v systemd-tmpfiles >/dev/null 2>&1; then
+			systemd-tmpfiles --create "$TMPFILES_CONF" >/dev/null 2>&1 || true
+		fi
 	else
 		rm -f "$TMPFILES_CONF"
 	fi
 	if ((CREATED_RUN_DIR)); then
 		rm -rf "$RUN_ROOT/$SERVER"
+	elif [[ -n "$OLD_RUN_DIR_META" && -d "$RUN_ROOT/$SERVER" && ! -L "$RUN_ROOT/$SERVER" ]]; then
+		local old_uid old_gid old_mode
+		read -r old_uid old_gid old_mode <<<"$OLD_RUN_DIR_META"
+		chown "$old_uid:$old_gid" "$RUN_ROOT/$SERVER" >/dev/null 2>&1 || true
+		chmod "$old_mode" "$RUN_ROOT/$SERVER" >/dev/null 2>&1 || true
 	fi
 	if ((UNIT_EXISTED)); then
 		install -o root -g root -m 0644 "$WORKDIR/old.server.unit" "$SYSTEMD_UNIT_DIR/proxytool-server@$SERVER.service"
@@ -337,8 +346,10 @@ if [[ -e "$TMPFILES_CONF" || -L "$TMPFILES_CONF" ]]; then
 	cp -a "$TMPFILES_CONF" "$WORKDIR/old.tmpfiles.conf"
 	TMPFILES_EXISTED=1
 fi
-if [[ ! -e "$RUN_ROOT/$SERVER" ]]; then
+if [[ ! -e "$RUN_ROOT/$SERVER" && ! -L "$RUN_ROOT/$SERVER" ]]; then
 	CREATED_RUN_DIR=1
+elif [[ -d "$RUN_ROOT/$SERVER" && ! -L "$RUN_ROOT/$SERVER" ]]; then
+	OLD_RUN_DIR_META="$(stat -c '%u %g %a' "$RUN_ROOT/$SERVER")"
 fi
 ROLLBACK_ARMED=1
 
