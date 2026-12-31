@@ -10,6 +10,98 @@ use proxytool_core::policy::{
 use proxytool_core::{fmt, model::Node};
 use std::path::{Path, PathBuf};
 
+/// HTTP 订阅建连超时（秒）。
+const SUB_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// HTTP 订阅单次读响应空闲超时（秒），避免慢速大文件被总超时误杀。
+const SUB_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// HTTP 订阅单次尝试总超时（秒）。
+const SUB_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
+/// HTTP 订阅瞬态错误最大重试次数（总尝试次数 = 1 + SUB_MAX_RETRIES）。
+const SUB_MAX_RETRIES: usize = 2;
+/// HTTP 订阅重试基础退避时长（第 n 次重试等待 base * 2^(n-1)）。
+const SUB_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
+/// HTTP 订阅允许的最大重定向跳数。
+const SUB_MAX_REDIRECTS: usize = 5;
+
+fn build_http_client() -> Result<reqwest::Client> {
+    let redirect = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= SUB_MAX_REDIRECTS {
+            return attempt.error("HTTP 重定向超过 5 次");
+        }
+        let scheme = attempt.url().scheme().to_string();
+        if matches!(scheme.as_str(), "http" | "https") && attempt.url().host_str().is_some() {
+            attempt.follow()
+        } else {
+            attempt.error(format!("拒绝重定向到非 HTTP(S) 协议：{scheme:?}"))
+        }
+    });
+    Ok(reqwest::Client::builder()
+        .connect_timeout(SUB_CONNECT_TIMEOUT)
+        .read_timeout(SUB_READ_TIMEOUT)
+        .timeout(SUB_TOTAL_TIMEOUT)
+        .redirect(redirect)
+        .user_agent("proxytool/0.2")
+        .build()?)
+}
+
+/// 仅对瞬态网络/超时/读响应体错误重试；重定向策略拒绝、解压错误与 4xx 不重试。
+fn is_retryable_http_error(err: &reqwest::Error) -> bool {
+    if err.is_redirect() || err.is_decode() || err.is_builder() {
+        return false;
+    }
+    err.is_timeout() || err.is_connect() || err.is_body() || err.is_request()
+}
+
+fn format_http_error(err: &reqwest::Error) -> anyhow::Error {
+    if err.is_timeout() {
+        anyhow!("请求超时：{err:#}")
+    } else if err.is_connect() {
+        anyhow!("连接失败：{err:#}")
+    } else {
+        anyhow!("{err:#}")
+    }
+}
+
+async fn fetch_http_with_retry(
+    client: &reqwest::Client,
+    url: &str,
+    max_retries: usize,
+    base_delay: Duration,
+) -> Result<String> {
+    let mut attempt = 0usize;
+    loop {
+        let retry_err = match client.get(url).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    match resp.text().await {
+                        Ok(text) => return Ok(text),
+                        Err(e) if is_retryable_http_error(&e) => format_http_error(&e),
+                        Err(e) => return Err(format_http_error(&e)),
+                    }
+                } else if status.is_server_error() {
+                    anyhow!("http {status}")
+                } else {
+                    return Err(anyhow!("http {status}"));
+                }
+            }
+            Err(e) if is_retryable_http_error(&e) => format_http_error(&e),
+            Err(e) => return Err(format_http_error(&e)),
+        };
+
+        if attempt >= max_retries {
+            return Err(retry_err);
+        }
+        let backoff = base_delay.saturating_mul(1u32 << attempt);
+        attempt += 1;
+        say!(
+            "  [重试 {attempt}/{max_retries}] {url} 瞬态失败，{:.1}s 后重试：{retry_err}",
+            backoff.as_secs_f64()
+        );
+        tokio::time::sleep(backoff).await;
+    }
+}
+
 /// 抓取订阅原文：严格校验协议白名单、HTTP 重定向目标与 git/SSH 防注入参数。
 pub async fn fetch_subscription(
     url: &str,
@@ -21,28 +113,8 @@ pub async fn fetch_subscription(
     if let Some(spec) = expanded.strip_prefix("git+") {
         return fetch_git_spec(spec, data_dir, allowed_git_hosts).await;
     }
-    let redirect = reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 5 {
-            return attempt.error("HTTP 重定向超过 5 次");
-        }
-        let scheme = attempt.url().scheme().to_string();
-        if matches!(scheme.as_str(), "http" | "https") && attempt.url().host_str().is_some() {
-            attempt.follow()
-        } else {
-            attempt.error(format!("拒绝重定向到非 HTTP(S) 协议：{scheme:?}"))
-        }
-    });
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .redirect(redirect)
-        .user_agent("proxytool/0.2")
-        .build()?;
-    let resp = client.get(&expanded).send().await?;
-    if !resp.status().is_success() {
-        return Err(anyhow!("http {}", resp.status()));
-    }
-    let text = resp.text().await?;
-    Ok(text)
+    let client = build_http_client()?;
+    fetch_http_with_retry(&client, &expanded, SUB_MAX_RETRIES, SUB_RETRY_BASE_DELAY).await
 }
 
 /// 缓存目录名：使用规范化仓库身份的 SHA-256 摘要，消除路径字符替换碰撞。
@@ -556,6 +628,152 @@ mod tests {
         assert!(
             err.contains("拒绝重定向到非 HTTP(S) 协议") || err.contains("http 302"),
             "意外错误：{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_gzip_response_is_decompressed() {
+        use std::io::Write;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let payload = b"vless://u@198.51.100.9:443#gz\n";
+        // 直接用系统 gzip 生成标准 gzip 字节流，避免为测试新增 flate2 依赖。
+        let mut child = std::process::Command::new("gzip")
+            .arg("-c")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("启动 gzip 失败");
+        child.stdin.as_mut().unwrap().write_all(payload).unwrap();
+        let gz = child.wait_with_output().unwrap();
+        assert!(gz.status.success());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(
+                req.contains("accept-encoding:") && req.contains("gzip"),
+                "请求头应包含 Accept-Encoding: gzip：{req}"
+            );
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                gz.stdout.len()
+            );
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(&gz.stdout).await.unwrap();
+        });
+
+        let url = format!("http://{addr}/sub.txt");
+        let text = fetch_subscription(&url, Path::new("/tmp"), &[])
+            .await
+            .unwrap();
+        srv.await.unwrap();
+        assert_eq!(text.as_bytes(), payload);
+    }
+
+    #[tokio::test]
+    async fn http_retries_transient_5xx_then_succeeds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let resp = if idx == 0 {
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        let client = build_http_client().unwrap();
+        let url = format!("http://{addr}/sub.txt");
+        let text = fetch_http_with_retry(&client, &url, 2, Duration::from_millis(10))
+            .await
+            .unwrap();
+        srv.await.unwrap();
+        assert_eq!(text, "ok");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn http_does_not_retry_4xx() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let client = build_http_client().unwrap();
+        let url = format!("http://{addr}/sub.txt");
+        let err = fetch_http_with_retry(&client, &url, 2, Duration::from_millis(10))
+            .await
+            .unwrap_err()
+            .to_string();
+        srv.await.unwrap();
+        assert!(err.contains("404"), "意外错误：{err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "4xx 不得重试");
+    }
+
+    #[tokio::test]
+    async fn http_retries_read_timeout_and_stops_after_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncReadExt;
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                });
+            }
+        });
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(200))
+            .read_timeout(Duration::from_millis(80))
+            .timeout(Duration::from_millis(150))
+            .build()
+            .unwrap();
+        let url = format!("http://{addr}/slow.txt");
+        let err = fetch_http_with_retry(&client, &url, 2, Duration::from_millis(10))
+            .await
+            .unwrap_err()
+            .to_string();
+        srv.abort();
+        assert!(
+            err.contains("请求超时") || err.to_ascii_lowercase().contains("timed out"),
+            "意外错误：{err}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            3,
+            "初次 + 2 次重试应共 3 次请求"
         );
     }
 }
